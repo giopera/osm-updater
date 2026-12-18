@@ -1,0 +1,79 @@
+# OSM updater + PostGIS. Start with:  docker compose up -d
+#
+# Client programs join the Docker network "osm" (external: true in their
+# compose file) and reach:
+#   - the control API at http://osm-updater:8000 (ask for features to track)
+#   - PostGIS at postgis:5432 (read the views osm_feeds.<name>)
+name: osm-updater
+
+x-app: &app
+  image: ${IMAGE:-ghcr.io/giopera/osm-updater:latest}
+  build: .
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql://${POSTGRES_USER:-osm}:${POSTGRES_PASSWORD:-osm}@postgis:5432/${POSTGRES_DB:-geo}
+  depends_on:
+    postgis:
+      condition: service_healthy
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  postgis:
+    image: postgis/postgis:16-3.5
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-osm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-osm}
+      POSTGRES_DB: ${POSTGRES_DB:-geo}
+    # Durability first: fsync, full_page_writes and synchronous_commit stay on.
+    command: >
+      postgres -c shared_buffers=256MB -c work_mem=32MB -c maintenance_work_mem=256MB
+               -c synchronous_commit=on -c fsync=on -c full_page_writes=on
+    stop_grace_period: 60s
+    shm_size: 256m
+    ports:
+      - "${POSTGIS_PORT:-127.0.0.1:5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [osm]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  updater:
+    <<: *app
+    command: ["osm-updater", "loop"]
+    stop_grace_period: 30s
+    volumes:
+      - osmdata:/data
+    networks: [osm]
+
+  control:
+    <<: *app
+    command: ["uvicorn", "osmupdater.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    networks:
+      osm:
+        aliases: [osm-updater]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+networks:
+  osm:
+    name: osm
+
+volumes:
+  pgdata:
+  osmdata:
