@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -23,6 +24,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/giopera/osm-updater/internal/config"
+	"github.com/giopera/osm-updater/internal/filters"
+	"github.com/giopera/osm-updater/internal/osmdata"
 	"github.com/giopera/osm-updater/internal/subs"
 )
 
@@ -32,6 +35,9 @@ var openapi []byte
 type Server struct {
 	Cfg  *config.Config
 	Pool *pgxpool.Pool
+
+	nearbyOnce sync.Once
+	nearbySem  chan struct{} // one extract read at a time
 }
 
 // Handler returns the HTTP routes.
@@ -48,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/subscriptions/{name}", s.auth(s.get))
 	mux.HandleFunc("PUT /v1/subscriptions/{name}", s.auth(s.put))
 	mux.HandleFunc("DELETE /v1/subscriptions/{name}", s.auth(s.delete))
+	mux.HandleFunc("POST /v1/nearby", s.auth(s.nearby))
 	mux.HandleFunc("GET /v1/status", s.status)
 	mux.HandleFunc("GET /healthz", s.healthz)
 	return logRequests(mux)
@@ -175,6 +182,79 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type nearbyIn struct {
+	Points   []osmdata.NearbyPoint `json:"points"`
+	Radius   float64               `json:"radius_m"`
+	Filters  []string              `json:"filters"`
+	Require  []string              `json:"require"`
+	Tags     []string              `json:"tags"`
+	Limit    int                   `json:"limit"`
+	Distinct string                `json:"distinct"`
+}
+
+// nearby finds the objects near some points in the extract on disk. It reads
+// the whole extract (a minute or two for Italy), one request at a time.
+func (s *Server) nearby(w http.ResponseWriter, r *http.Request) {
+	var in nearbyIn
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&in); err != nil {
+		detail(w, 422, "body must be JSON: {\"points\": [{\"id\", \"lon\", \"lat\"}...], \"radius_m\", \"filters\": [...]}")
+		return
+	}
+	fs, err := filters.ParseAll(in.Filters)
+	switch {
+	case err != nil:
+		detail(w, 422, err.Error())
+		return
+	case len(in.Filters) > 50:
+		detail(w, 422, "filters: at most 50 expressions")
+		return
+	case len(in.Points) == 0 || len(in.Points) > 200000:
+		detail(w, 422, "points: between 1 and 200000")
+		return
+	case in.Radius <= 0 || in.Radius > 1000:
+		detail(w, 422, "radius_m: more than 0, at most 1000")
+		return
+	case in.Limit < 0:
+		detail(w, 422, "limit: 0 (no limit) or more")
+		return
+	}
+	for _, p := range in.Points {
+		if p.ID == "" || p.Lon < -180 || p.Lon > 180 || p.Lat < -90 || p.Lat > 90 || p.Lon != p.Lon || p.Lat != p.Lat {
+			detail(w, 422, "points: each needs an id and a valid lon, lat")
+			return
+		}
+	}
+	s.nearbyOnce.Do(func() { s.nearbySem = make(chan struct{}, 1) })
+	select {
+	case s.nearbySem <- struct{}{}:
+		defer func() { <-s.nearbySem }()
+	case <-r.Context().Done():
+		return
+	}
+	start := time.Now()
+	res, err := osmdata.NearbyInExtract(r.Context(), s.Cfg, osmdata.NearbyQuery{
+		Points: in.Points, Radius: in.Radius, Filters: fs, Require: in.Require, Tags: in.Tags, Limit: in.Limit, Distinct: in.Distinct})
+	if errors.Is(err, osmdata.ErrNoExtract) {
+		w.Header().Set("Retry-After", "600")
+		detail(w, http.StatusServiceUnavailable, "the extract is not on disk yet (or KEEP_EXTRACT=false)")
+		return
+	}
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.Error("nearby lookup failed", "error", err)
+			detail(w, http.StatusInternalServerError, "internal error")
+		}
+		return
+	}
+	slog.Info("nearby lookup", "points", len(in.Points), "found", len(res.Results), "nodes", res.Nodes,
+		"took", time.Since(start).Round(time.Second))
+	out := map[string]any{"results": res.Results}
+	if !res.ExtractTimestamp.IsZero() {
+		out["extract_timestamp"] = res.ExtractTimestamp.Format(time.RFC3339)
+	}
+	writeJSON(w, 200, out)
 }
 
 // status reports the replication position and pipeline health.

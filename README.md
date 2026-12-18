@@ -74,6 +74,7 @@ published on the host. When `CONTROL_TOKEN` is set, requests need
 | `PUT /v1/subscriptions/{name}` | Create or change a subscription. Body: `{"filters": [...], "description": "..."}`. Idempotent: clients can call it at every start. Returns the view name and the status. |
 | `GET /v1/subscriptions`, `GET /v1/subscriptions/{name}` | Status, `data_version`, filters |
 | `DELETE /v1/subscriptions/{name}` | Drop the subscription and its view; objects no other subscription needs are removed |
+| `POST /v1/nearby` | Objects near some points, read from the extract on disk (see below) |
 | `GET /v1/status` | Replication position, number of objects, errors (no token needed) |
 | `GET /openapi.json` | OpenAPI description |
 | `GET /healthz` | 200 when the database answers |
@@ -83,6 +84,32 @@ curl -X PUT http://osm-updater:8000/v1/subscriptions/cscs_charging \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"filters": ["nwr/amenity=charging_station", "nwr/man_made=charge_point"]}'
 ```
+
+### Nearby lookups
+
+Some features are too dense to subscribe to (all streets, all buildings), but
+a client may need them only around a few places: for example the names of the
+streets around each charging station. `POST /v1/nearby` answers that from the
+extract the updater keeps on disk, without storing anything:
+
+```sh
+curl -X POST http://osm-updater:8000/v1/nearby \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"points": [{"id": "a", "lon": 8.9339, "lat": 44.4075}], "radius_m": 150,
+       "filters": ["w/highway", "w/place=square"], "require": ["name"], "tags": ["name"],
+       "distinct": "name", "limit": 20}'
+# {"extract_timestamp": "...", "results": {"a": [{"osm_type": "w", "osm_id": 684309917,
+#   "distance_m": 1.9, "tags": {"name": "Piazza De Ferrari"}}, ...]}}
+```
+
+- Nodes and ways only; distances go to the nearest node or segment of a way.
+  `distinct` keeps the nearest object per value of a tag (a street is often
+  many ways), `limit` the nearest N per point.
+- Up to 200,000 points, radius up to 1 km. The whole extract is read (three
+  passes, about a minute for Italy, a few hundred MB of memory), one request at a
+  time, so ask for all points at once and cache the answers.
+- The data is as old as the extract (at most a week). 503 while the extract is
+  not on disk (first start, or `KEEP_EXTRACT=false`).
 
 ## Running (Docker)
 

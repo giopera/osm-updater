@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="test">
+  <!-- Via Roma, east-west at lat 45.0000, from lon 9.0000 to 9.0100 (about 790 m, one segment) -->
+  <node id="1" lat="45.0000" lon="9.0000" version="1"/>
+  <node id="2" lat="45.0000" lon="9.0100" version="1"/>
+  <!-- Piazza Garibaldi, a closed way around 45.0020, 9.0050 -->
+  <node id="3" lat="45.0019" lon="9.0049" version="1"/>
+  <node id="4" lat="45.0019" lon="9.0051" version="1"/>
+  <node id="5" lat="45.0021" lon="9.0051" version="1"/>
+  <node id="6" lat="45.0021" lon="9.0049" version="1"/>
+  <!-- an unnamed service road near the point -->
+  <node id="7" lat="45.0005" lon="9.0050" version="1"/>
+  <node id="8" lat="45.0006" lon="9.0052" version="1"/>
+  <!-- a named node (bus stop), and a street far away -->
+  <node id="9" lat="45.0003" lon="9.0050" version="1"><tag k="highway" v="bus_stop"/><tag k="name" v="Fermata Roma"/></node>
+  <node id="12" lat="45.0004" lon="9.0050" version="1"><tag k="name" v="Via Roma"/></node>
+  <node id="10" lat="46.0000" lon="10.0000" version="1"/>
+  <node id="11" lat="46.0000" lon="10.0010" version="1"/>
+  <way id="100" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="name" v="Via Roma"/></way>
+  <way id="101" version="1"><nd ref="3"/><nd ref="4"/><nd ref="5"/><nd ref="6"/><nd ref="3"/><tag k="place" v="square"/><tag k="name" v="Piazza Garibaldi"/></way>
+  <way id="102" version="1"><nd ref="7"/><nd ref="8"/><tag k="highway" v="service"/></way>
+  <way id="103" version="1"><nd ref="10"/><nd ref="11"/><tag k="highway" v="primary"/><tag k="name" v="Via Lontana"/></way>
+</osm>
