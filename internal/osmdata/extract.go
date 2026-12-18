@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -269,6 +270,8 @@ func extractTimestamp(ctx context.Context, cfg *config.Config, http *netx.Client
 
 // getExtract returns the extract on disk (downloaded again when fresh or older than a week).
 func getExtract(ctx context.Context, cfg *config.Config, http *netx.Client, fresh bool) (string, time.Time, error) {
+	extractMu.Lock()
+	defer extractMu.Unlock()
 	dir := filepath.Join(cfg.DataDir, "osm")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", time.Time{}, err
@@ -290,6 +293,36 @@ func getExtract(ctx context.Context, cfg *config.Config, http *netx.Client, fres
 		}
 	}
 	return pbf, extractTimestamp(ctx, cfg, http, pbf), nil
+}
+
+// extractMu: one download of the extract at a time (imports and EnsureExtract).
+var extractMu sync.Mutex
+
+// EnsureExtract keeps the extract on disk for POST /v1/nearby when
+// KEEP_EXTRACT is on: it downloads it when missing (a database imported
+// before the extract was kept, or by a version that removed it) and again
+// when older than a week. The new file replaces the old one only once
+// complete, so lookups keep working meanwhile. It returns true if it downloaded.
+func EnsureExtract(ctx context.Context, cfg *config.Config) (bool, error) {
+	if !cfg.KeepExtract {
+		return false, nil
+	}
+	extractMu.Lock()
+	defer extractMu.Unlock()
+	pbf := ExtractPath(cfg)
+	if st, err := os.Stat(pbf); err == nil && time.Since(st.ModTime()) <= 7*24*time.Hour {
+		return false, nil
+	}
+	http := netx.New(cfg.UserAgent)
+	md5 := ""
+	if b, err := http.Bytes(ctx, cfg.OSMExtractURL+".md5", time.Minute); err == nil && len(strings.Fields(string(b))) > 0 {
+		md5 = strings.Fields(string(b))[0]
+	}
+	slog.Info("downloading extract for nearby lookups", "url", cfg.OSMExtractURL)
+	if err := http.Download(ctx, cfg.OSMExtractURL, pbf, md5); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ImportResult summarizes an import.
