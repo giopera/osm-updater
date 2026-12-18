@@ -108,8 +108,10 @@ curl -X POST http://osm-updater:8000/v1/nearby \
 - Up to 200,000 points, radius up to 1 km. The whole extract is read (three
   passes, about a minute for Italy, a few hundred MB of memory), one request at a
   time, so ask for all points at once and cache the answers.
-- The data is as old as the extract (at most a week). 503 while the extract is
-  not on disk (first start, or `KEEP_EXTRACT=false`).
+- The data is as old as the extract (at most a week: the updater downloads it
+  again in the background when older, and when missing, for example on a
+  database imported by an earlier version). 503 while the extract is not on
+  disk (first download, or `KEEP_EXTRACT=false`).
 
 ## Running (Docker)
 

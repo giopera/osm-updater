@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -71,6 +72,9 @@ type Updater struct {
 	Cfg     *config.Config
 	Pool    *pgxpool.Pool
 	Backoff *Backoff
+
+	extractBusy   atomic.Bool // a background extract download is running
+	extractFailed time.Time   // when the last one failed (written by it before clearing extractBusy)
 }
 
 func (u *Updater) runJob(ctx context.Context, name string, fn func() error) bool {
@@ -134,6 +138,11 @@ func (u *Updater) Step(ctx context.Context) (bool, error) {
 			})
 		}
 
+		// The extract stays on disk for nearby lookups (it is already there
+		// after an import, unless KEEP_EXTRACT=false). Downloaded in the
+		// background: it can take most of an hour, replication goes on.
+		u.ensureExtract(ctx)
+
 		if rep, err = db.GetReplication(ctx, u.Pool); err != nil {
 			return false, err
 		}
@@ -169,6 +178,25 @@ func (u *Updater) Step(ctx context.Context) (bool, error) {
 		}
 	}
 	return busy, db.SetState(ctx, u.Pool, "heartbeat", db.ISO(time.Now()))
+}
+
+// ensureExtract starts a background download of the extract when it is
+// missing or old, unless one is running or one failed in the last 30 minutes.
+func (u *Updater) ensureExtract(ctx context.Context) {
+	if !u.Cfg.KeepExtract || !u.extractBusy.CompareAndSwap(false, true) {
+		return
+	}
+	if time.Since(u.extractFailed) < 30*time.Minute {
+		u.extractBusy.Store(false)
+		return
+	}
+	go func() {
+		defer u.extractBusy.Store(false)
+		if _, err := osmdata.EnsureExtract(ctx, u.Cfg); err != nil && ctx.Err() == nil {
+			slog.Error("extract download failed, retrying in 30 min", "error", err)
+			u.extractFailed = time.Now()
+		}
+	}()
 }
 
 // Loop runs Step until ctx is cancelled (or once).
