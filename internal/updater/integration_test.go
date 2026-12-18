@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,17 @@ func TestSubscriptionsFeedsAndVersions(t *testing.T) {
 	if again.Description == nil || *again.Description != desc || again.Status != "ready" {
 		t.Fatalf("%+v", again)
 	}
+
+	// A client's own view on a feed survives a change of the subscription,
+	// and blocks its deletion.
+	exec(t, ctx, pool, "CREATE VIEW public.on_feed AS SELECT osm_id FROM osm_feeds.charging")
+	must(subs.Upsert(ctx, pool, "charging", []string{"man_made=charge_point", "amenity=charging_station"}, nil))
+	must(subs.Upsert(ctx, pool, "charging", []string{"man_made=charge_point", "amenity=charging_station", "amenity=car_charger"}, nil))
+	must(subs.Upsert(ctx, pool, "charging", []string{"man_made=charge_point", "amenity=charging_station"}, nil))
+	if _, err := subs.Delete(ctx, pool, "charging"); !errors.Is(err, subs.ErrInUse) {
+		t.Fatal("delete with a dependent view:", err)
+	}
+	exec(t, ctx, pool, "DROP VIEW public.on_feed")
 
 	v0 := versions(t, ctx, pool)
 	write(t, ctx, cfg, pool, []*osmdata.Obj{

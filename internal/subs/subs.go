@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/giopera/osm-updater/internal/db"
 	"github.com/giopera/osm-updater/internal/filters"
@@ -32,6 +33,9 @@ const NotifyChannel = "osm_updater"
 
 // ErrInvalid wraps validation errors (HTTP 422).
 var ErrInvalid = errors.New("invalid")
+
+// ErrInUse: a client's own views depend on the feed view (HTTP 409).
+var ErrInUse = errors.New("other database objects depend on the feed view; drop them first")
 
 type Subscription struct {
 	Name        string     `json:"name"`
@@ -106,8 +110,9 @@ func viewIdent(name string) string { return pgx.Identifier{"osm_feeds", name}.Sa
 func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter) error {
 	view := viewIdent(name)
 	for _, stmt := range []string{
-		"DROP VIEW IF EXISTS " + view,
-		"CREATE VIEW " + view + ` AS
+		// Replaced in place, not dropped: client programs build their own
+		// views on top of it, which DROP VIEW would refuse to break.
+		"CREATE OR REPLACE VIEW " + view + ` AS
         SELECT osm_type, osm_id, version, timestamp, tags, geom, point, updated_at
         FROM osmu.object WHERE ` + filters.Where(fs),
 		"GRANT SELECT ON " + view + " TO osm_reader",
@@ -251,6 +256,10 @@ func Delete(ctx context.Context, q db.Q, name string) (bool, error) {
 	}
 	found := tag.RowsAffected() > 0
 	if _, err := tx.Exec(ctx, "DROP VIEW IF EXISTS "+viewIdent(name)); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "2BP01" {
+			return false, fmt.Errorf("%w: %s", ErrInUse, pgErr.Detail)
+		}
 		return false, err
 	}
 	if found {

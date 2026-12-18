@@ -162,6 +162,10 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 	c, cancel := ctx(r)
 	defer cancel()
 	found, err := subs.Delete(c, s.Pool, r.PathValue("name"))
+	if errors.Is(err, subs.ErrInUse) {
+		detail(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		fail(w, r, err)
 		return
