@@ -61,6 +61,9 @@ services:
   control:
     <<: *app
     command: ["serve"]
+    # Read-only: POST /v1/nearby reads the extract the updater keeps.
+    volumes:
+      - osmdata:/data:ro
     networks:
       osm:
         aliases: [osm-updater]

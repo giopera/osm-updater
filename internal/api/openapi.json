@@ -3,11 +3,12 @@
   "info": {
     "title": "OSM updater",
     "version": "0.2.0",
-    "description": "Ask the updater to keep a set of OpenStreetMap features up to date in PostGIS. Read them from the view `osm_feeds.<name>`. When CONTROL_TOKEN is set, the /v1/subscriptions routes need `Authorization: Bearer <token>`."
+    "description": "Ask the updater to keep a set of OpenStreetMap features up to date in PostGIS. Read them from the view `osm_feeds.<name>`. When CONTROL_TOKEN is set, the /v1/subscriptions and /v1/nearby routes need `Authorization: Bearer <token>`."
   },
   "components": {
     "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
     "schemas": {
+      "NearbyIn": {"type": "object", "required": ["points", "radius_m", "filters"], "properties": {"points": {"type": "array", "minItems": 1, "maxItems": 200000, "items": {"type": "object", "required": ["id", "lon", "lat"], "properties": {"id": {"type": "string"}, "lon": {"type": "number"}, "lat": {"type": "number"}}}}, "radius_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}, "filters": {"type": "array", "items": {"type": "string"}, "description": "Same syntax as subscriptions; nodes and ways only (relations are not looked at).", "examples": [["w/highway", "w/place=square"]]}, "require": {"type": "array", "items": {"type": "string"}, "description": "Keys the objects must also have, e.g. [\"name\"]."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags to return (all when omitted)."}, "limit": {"type": "integer", "minimum": 0, "description": "Most objects per point, nearest first (0: no limit)."}, "distinct": {"type": "string", "description": "Keep only the nearest object for each value of this tag, e.g. \"name\" (a street is often many ways)."}}},
       "SubscriptionIn": {
         "type": "object",
         "required": ["filters"],
@@ -67,6 +68,7 @@
         "responses": {"204": {"description": "Deleted"}, "404": {"description": "No such subscription"}}
       }
     },
+    "/v1/nearby": {"post": {"summary": "Objects near some points, from the extract on disk", "description": "Reads the whole regional extract (about a minute for Italy), one request at a time: for dense features (streets, buildings) needed only around some places, where data as old as the extract (at most a week) is enough. Distances are from the point to the nearest node or segment of a way. 503 while the extract is not on disk.", "security": [{"bearer": []}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NearbyIn"}}}}, "responses": {"200": {"description": "`{\"extract_timestamp\": ..., \"results\": {<point id>: [{\"osm_type\", \"osm_id\", \"distance_m\", \"tags\"}...]}}`; points with nothing nearby are left out."}, "401": {"description": "Missing or wrong token"}, "422": {"description": "Invalid body"}, "503": {"description": "The extract is not on disk"}}}},
     "/v1/status": {
       "get": {"summary": "Replication position and pipeline health", "responses": {"200": {"description": "Status"}}}
     },
