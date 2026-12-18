@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<osmChange version="0.6">
+ <modify><node id="1" version="2" lat="45.0" lon="9.0"/></modify>
+ <create><node id="7" version="1" lat="45.5" lon="9.5"><tag k="amenity" v="charging_station"/></node></create>
+ <create><node id="8" version="1" lat="48.8" lon="2.3"><tag k="amenity" v="charging_station"/></node></create>
+ <modify><node id="3" version="2" lat="45.2" lon="9.1"/></modify>
+ <modify><way id="11" version="1"><nd ref="7"/><nd ref="99"/><tag k="amenity" v="charging_station"/></way></modify>
+ <delete><way id="10" version="3"/></delete>
+ <modify><node id="9" version="1" lat="45.5" lon="9.5"><tag k="amenity" v="charging_station"/></node></modify>
+ <delete><node id="9" version="2" lat="45.5" lon="9.5"/></delete>
+</osmChange>

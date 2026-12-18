@@ -21,8 +21,8 @@ jobs:
       DATABASE_URL: postgresql://osm:osm@localhost:5432/geo
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.13"
-      - run: pip install -e ".[test]"
-      - run: pytest -q tests
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...

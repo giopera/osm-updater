@@ -1,0 +1,77 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OSM updater",
+    "version": "0.2.0",
+    "description": "Ask the updater to keep a set of OpenStreetMap features up to date in PostGIS. Read them from the view `osm_feeds.<name>`. When CONTROL_TOKEN is set, the /v1/subscriptions routes need `Authorization: Bearer <token>`."
+  },
+  "components": {
+    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+    "schemas": {
+      "SubscriptionIn": {
+        "type": "object",
+        "required": ["filters"],
+        "properties": {
+          "filters": {
+            "type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string"},
+            "description": "osmium tags-filter expressions: [nwr/]key[=value[,value...]]",
+            "examples": [["nwr/amenity=charging_station", "nwr/man_made=charge_point"]]
+          },
+          "description": {"type": ["string", "null"], "maxLength": 500}
+        }
+      },
+      "Subscription": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "view": {"type": "string", "description": "osm_feeds.<name>"},
+          "filters": {"type": "array", "items": {"type": "string"}},
+          "description": {"type": ["string", "null"]},
+          "status": {"type": "string", "enum": ["backfill", "catching_up", "ready"]},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"},
+          "ready_at": {"type": ["string", "null"], "format": "date-time"},
+          "data_version": {"type": "integer", "description": "grows every time an object of the feed changes"},
+          "changed_at": {"type": ["string", "null"], "format": "date-time"}
+        }
+      },
+      "Error": {"type": "object", "properties": {"detail": {"type": "string"}}}
+    }
+  },
+  "paths": {
+    "/v1/subscriptions": {
+      "get": {
+        "summary": "List subscriptions", "security": [{"bearer": []}],
+        "responses": {"200": {"description": "Subscriptions", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Subscription"}}}}}}
+      }
+    },
+    "/v1/subscriptions/{name}": {
+      "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"}}],
+      "get": {
+        "summary": "Get a subscription", "security": [{"bearer": []}],
+        "responses": {
+          "200": {"description": "The subscription", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Subscription"}}}},
+          "404": {"description": "No such subscription", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "put": {
+        "summary": "Create or change a subscription. Idempotent: clients call it at every start.", "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SubscriptionIn"}}}},
+        "responses": {
+          "200": {"description": "The subscription", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Subscription"}}}},
+          "422": {"description": "Invalid name or filters", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Delete a subscription and its view", "security": [{"bearer": []}],
+        "responses": {"204": {"description": "Deleted"}, "404": {"description": "No such subscription"}}
+      }
+    },
+    "/v1/status": {
+      "get": {"summary": "Replication position and pipeline health", "responses": {"200": {"description": "Status"}}}
+    },
+    "/healthz": {
+      "get": {"summary": "Database reachable", "responses": {"200": {"description": "OK"}, "503": {"description": "Database unavailable"}}}
+    }
+  }
+}

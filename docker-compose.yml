@@ -52,7 +52,7 @@ services:
 
   updater:
     <<: *app
-    command: ["osm-updater", "loop"]
+    command: ["loop"]
     stop_grace_period: 30s
     volumes:
       - osmdata:/data
@@ -60,12 +60,12 @@ services:
 
   control:
     <<: *app
-    command: ["uvicorn", "osmupdater.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["serve"]
     networks:
       osm:
         aliases: [osm-updater]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      test: ["CMD", "osm-updater", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

@@ -27,7 +27,9 @@ run in their own stacks.
   `osm_feeds.<name>`, with only its objects.
 - **Import.** A new subscription whose filters are not already covered by
   another one is imported from the regional extract (kept on disk, refreshed
-  weekly), then brought up to date by the diffs. Its `status` goes
+  weekly), then brought up to date by the diffs. The extract is read in three
+  passes (relations, ways, nodes), keeping in memory only the matching objects
+  and the nodes and member ways their geometry needs. Its `status` goes
   `backfill` → `catching_up` → `ready`. Read the view only when `ready`:
   before that it can be incomplete or behind.
 - **Replication.** Minutely diffs cropped to Italy from openstreetmap.fr; the
@@ -73,7 +75,8 @@ published on the host. When `CONTROL_TOKEN` is set, requests need
 | `GET /v1/subscriptions`, `GET /v1/subscriptions/{name}` | Status, `data_version`, filters |
 | `DELETE /v1/subscriptions/{name}` | Drop the subscription and its view; objects no other subscription needs are removed |
 | `GET /v1/status` | Replication position, number of objects, errors (no token needed) |
-| `GET /docs` | OpenAPI documentation |
+| `GET /openapi.json` | OpenAPI description |
+| `GET /healthz` | 200 when the database answers |
 
 ```sh
 curl -X PUT http://osm-updater:8000/v1/subscriptions/cscs_charging \
@@ -123,8 +126,8 @@ docker compose exec updater osm-updater list                      # subscription
 docker compose exec updater osm-updater subscribe fuel nwr/amenity=fuel
 docker compose exec updater osm-updater unsubscribe fuel
 docker compose exec updater osm-updater import                    # full re-import now
-docker compose exec control python -c \
-  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/v1/status').read().decode())"
+docker compose exec updater osm-updater replicate                 # one batch of diffs now
+docker compose exec control osm-updater healthcheck http://127.0.0.1:8000/v1/status
 ```
 
 To update: `docker compose pull && docker compose up -d`.
@@ -143,10 +146,24 @@ To update: `docker compose pull && docker compose up -d`.
 
 ## Development
 
+The updater is one static Go binary, `osm-updater` (Go 1.25): `loop` runs the
+updater, `serve` the control API, and the other commands (`osm-updater help`)
+are for maintenance.
+
+| Package | |
+| --- | --- |
+| `cmd/osm-updater` | Command line |
+| `internal/filters` | Tag filters: parsing, matching, covering, SQL |
+| `internal/subs` | Subscriptions and their views |
+| `internal/osmdata` | Extract import, replication diffs, OSM API geometry, region border |
+| `internal/updater` | Update loop, client logins |
+| `internal/api` | Control API |
+| `internal/db` | Pool, schema (`schema.sql`), checkpoints |
+
 ```sh
 docker run -d --name osm-db -e POSTGRES_USER=osm -e POSTGRES_PASSWORD=osm -e POSTGRES_DB=geo -p 5432:5432 postgis/postgis:16-3.5
-pip install -e ".[test]"
-DATABASE_URL=postgresql://osm:osm@localhost:5432/geo pytest tests
+DATABASE_URL=postgresql://osm:osm@localhost:5432/geo go test ./...   # without DATABASE_URL only the unit tests run
+go build ./cmd/osm-updater
 ```
 
 ## Licences
