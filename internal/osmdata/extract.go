@@ -242,7 +242,7 @@ func ReadExtract(ctx context.Context, open opener, fs []filters.Filter) ([]*Obj,
 
 // extractTimestamp is the time of the data in the extract.
 func extractTimestamp(ctx context.Context, cfg *config.Config, http *netx.Client, pbf string) time.Time {
-	if ts, ok := headerTimestamp(ctx, pbf); ok {
+	if ts := extractHeaderTime(ctx, pbf); !ts.IsZero() {
 		return ts
 	}
 	// openstreetmap.fr publishes the extract position next to the file.
@@ -257,22 +257,6 @@ func extractTimestamp(ctx context.Context, cfg *config.Config, http *netx.Client
 	}
 	slog.Warn("extract has no replication timestamp, assuming one", "timestamp", db.ISO(ts))
 	return ts
-}
-
-// headerTimestamp reads the replication timestamp from the PBF header.
-func headerTimestamp(ctx context.Context, pbf string) (time.Time, bool) {
-	f, err := os.Open(pbf)
-	if err != nil {
-		return time.Time{}, false
-	}
-	defer f.Close()
-	s := osmpbf.New(ctx, f, 1)
-	defer s.Close()
-	h, err := s.Header()
-	if err != nil || h == nil || h.ReplicationTimestamp.IsZero() || h.ReplicationTimestamp.Year() <= 1970 {
-		return time.Time{}, false
-	}
-	return h.ReplicationTimestamp.UTC(), true
 }
 
 // remoteExtractTime reads the data time of the published extract from its .state.txt.
@@ -294,8 +278,8 @@ func remoteExtractTime(ctx context.Context, cfg *config.Config, http *netx.Clien
 // downloaded, not how old its data is: an extract downloaded a few days ago
 // may hold data from weeks earlier.
 func extractOutdated(ctx context.Context, cfg *config.Config, http *netx.Client, pbf string) bool {
-	local, ok := headerTimestamp(ctx, pbf)
-	if !ok {
+	local := extractHeaderTime(ctx, pbf)
+	if local.IsZero() {
 		return false
 	}
 	remote, err := remoteExtractTime(ctx, cfg, http)

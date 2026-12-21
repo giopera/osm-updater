@@ -120,8 +120,8 @@ func TestExtractOutdated(t *testing.T) {
 	// header.osm.pbf: the header block of an openstreetmap.fr extract
 	// (replication timestamp 2026-12-21T03:22:04Z).
 	pbf := filepath.Join("testdata", "header.osm.pbf")
-	if ts, ok := headerTimestamp(context.Background(), pbf); !ok || !ts.Equal(time.Date(2026, 12, 21, 3, 22, 4, 0, time.UTC)) {
-		t.Fatalf("header timestamp %v %v", ts, ok)
+	if ts := extractHeaderTime(context.Background(), pbf); !ts.Equal(time.Date(2026, 12, 21, 3, 22, 4, 0, time.UTC)) {
+		t.Fatalf("header timestamp %v", ts)
 	}
 	published := ""
 	srv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
