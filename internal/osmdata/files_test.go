@@ -2,13 +2,19 @@ package osmdata
 
 import (
 	"context"
+	"fmt"
+	stdhttp "net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/giopera/osm-updater/internal/config"
 	"github.com/giopera/osm-updater/internal/filters"
+	"github.com/giopera/osm-updater/internal/netx"
 )
 
 var testFilters = filters.MustParseAll([]string{"nwr/amenity=charging_station"})
@@ -107,5 +113,43 @@ func TestRelationLines(t *testing.T) {
 	}
 	if lines != "MULTILINESTRING((0 0,1 0,1 1,0 0))" {
 		t.Fatal(lines)
+	}
+}
+
+func TestExtractOutdated(t *testing.T) {
+	// header.osm.pbf: the header block of an openstreetmap.fr extract
+	// (replication timestamp 2026-12-21T03:22:04Z).
+	pbf := filepath.Join("testdata", "header.osm.pbf")
+	if ts, ok := headerTimestamp(context.Background(), pbf); !ok || !ts.Equal(time.Date(2026, 12, 21, 3, 22, 4, 0, time.UTC)) {
+		t.Fatalf("header timestamp %v %v", ts, ok)
+	}
+	published := ""
+	srv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/italy.state.txt") {
+			w.WriteHeader(stdhttp.StatusNotFound)
+			return
+		}
+		fmt.Fprintf(w, "sequenceNumber=1\ntimestamp=%s\n", strings.ReplaceAll(published, ":", `\:`))
+	}))
+	defer srv.Close()
+	cfg := &config.Config{OSMExtractURL: srv.URL + "/extracts/europe/italy.osm.pbf"}
+	cl := netx.New("test")
+	for _, c := range []struct {
+		published string
+		want      bool
+	}{
+		{"2026-12-21T03:22:04Z", false},
+		{"2026-12-22T01:00:00Z", false},
+		{"2026-12-22T05:00:00Z", true},
+	} {
+		published = c.published
+		if got := extractOutdated(context.Background(), cfg, cl, pbf); got != c.want {
+			t.Errorf("published %s: outdated %v, want %v", c.published, got, c.want)
+		}
+	}
+	// Unknown published time: keep the file.
+	cfg.OSMExtractURL = srv.URL + "/missing.osm.pbf"
+	if extractOutdated(context.Background(), cfg, cl, pbf) {
+		t.Error("outdated without a published time")
 	}
 }

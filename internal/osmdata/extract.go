@@ -242,21 +242,12 @@ func ReadExtract(ctx context.Context, open opener, fs []filters.Filter) ([]*Obj,
 
 // extractTimestamp is the time of the data in the extract.
 func extractTimestamp(ctx context.Context, cfg *config.Config, http *netx.Client, pbf string) time.Time {
-	if f, err := os.Open(pbf); err == nil {
-		s := osmpbf.New(ctx, f, 1)
-		h, err := s.Header()
-		s.Close()
-		f.Close()
-		if err == nil && h != nil && !h.ReplicationTimestamp.IsZero() && h.ReplicationTimestamp.Year() > 1970 {
-			return h.ReplicationTimestamp.UTC()
-		}
+	if ts, ok := headerTimestamp(ctx, pbf); ok {
+		return ts
 	}
 	// openstreetmap.fr publishes the extract position next to the file.
-	url := strings.TrimSuffix(cfg.OSMExtractURL, ".osm.pbf") + ".state.txt"
-	if b, err := http.Bytes(ctx, url, time.Minute); err == nil {
-		if st, err := parseState(string(b)); err == nil {
-			return st.Time
-		}
+	if ts, err := remoteExtractTime(ctx, cfg, http); err == nil {
+		return ts
 	} else {
 		slog.Warn("no extract state file", "error", err)
 	}
@@ -268,7 +259,58 @@ func extractTimestamp(ctx context.Context, cfg *config.Config, http *netx.Client
 	return ts
 }
 
-// getExtract returns the extract on disk (downloaded again when fresh or older than a week).
+// headerTimestamp reads the replication timestamp from the PBF header.
+func headerTimestamp(ctx context.Context, pbf string) (time.Time, bool) {
+	f, err := os.Open(pbf)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer f.Close()
+	s := osmpbf.New(ctx, f, 1)
+	defer s.Close()
+	h, err := s.Header()
+	if err != nil || h == nil || h.ReplicationTimestamp.IsZero() || h.ReplicationTimestamp.Year() <= 1970 {
+		return time.Time{}, false
+	}
+	return h.ReplicationTimestamp.UTC(), true
+}
+
+// remoteExtractTime reads the data time of the published extract from its .state.txt.
+func remoteExtractTime(ctx context.Context, cfg *config.Config, http *netx.Client) (time.Time, error) {
+	url := strings.TrimSuffix(cfg.OSMExtractURL, ".osm.pbf") + ".state.txt"
+	b, err := http.Bytes(ctx, url, time.Minute)
+	if err != nil {
+		return time.Time{}, err
+	}
+	st, err := parseState(string(b))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.Time, nil
+}
+
+// extractOutdated reports whether the published extract is more than a day
+// newer than the one on disk. The file's modification time is when it was
+// downloaded, not how old its data is: an extract downloaded a few days ago
+// may hold data from weeks earlier.
+func extractOutdated(ctx context.Context, cfg *config.Config, http *netx.Client, pbf string) bool {
+	local, ok := headerTimestamp(ctx, pbf)
+	if !ok {
+		return false
+	}
+	remote, err := remoteExtractTime(ctx, cfg, http)
+	if err != nil {
+		return false
+	}
+	if remote.Sub(local) > 24*time.Hour {
+		slog.Info("a newer extract is published", "on_disk", db.ISO(local), "published", db.ISO(remote))
+		return true
+	}
+	return false
+}
+
+// getExtract returns the extract on disk (downloaded again when fresh, older
+// than a week, or behind the published one by more than a day).
 func getExtract(ctx context.Context, cfg *config.Config, http *netx.Client, fresh bool) (string, time.Time, error) {
 	extractMu.Lock()
 	defer extractMu.Unlock()
@@ -280,7 +322,12 @@ func getExtract(ctx context.Context, cfg *config.Config, http *netx.Client, fres
 	if st, err := os.Stat(pbf); err == nil && (fresh || time.Since(st.ModTime()) > 7*24*time.Hour) {
 		os.Remove(pbf)
 	}
-	if _, err := os.Stat(pbf); err != nil {
+	// A backfill reuses the extract on disk, and replication moves back to
+	// its time for every subscription: download the published one when it
+	// is newer, so the rewind stays short. The download replaces the file
+	// only once complete.
+	_, err := os.Stat(pbf)
+	if err != nil || extractOutdated(ctx, cfg, http, pbf) {
 		md5 := ""
 		if b, err := http.Bytes(ctx, cfg.OSMExtractURL+".md5", time.Minute); err == nil && len(strings.Fields(string(b))) > 0 {
 			md5 = strings.Fields(string(b))[0]
