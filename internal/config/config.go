@@ -9,7 +9,7 @@ import (
 )
 
 // Version of the updater, reported by the control API.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 type Config struct {
 	DatabaseURL string
@@ -37,8 +37,8 @@ type Config struct {
 	OSMResyncDays          int
 	OSMMaxLagDays          int
 	// Ways and relations changed in a diff are fetched from the OSM API to get
-	// their geometry. A feed of very common features (all roads, all buildings)
-	// would hammer the API: refuse batches above this many fetches.
+	// their geometry (ways in bulk, 100 per request). A batch above this many
+	// is split into smaller ones; a single diff above it is refused.
 	OSMAPIMaxFetch int
 
 	// Control API. Requests must carry "Authorization: Bearer <token>" when set.
@@ -89,7 +89,7 @@ func Load() (*Config, error) {
 		OSMMaxBatchMB:          num("OSM_MAX_BATCH_MB", 64),
 		OSMResyncDays:          num("OSM_RESYNC_DAYS", 30),
 		OSMMaxLagDays:          num("OSM_MAX_LAG_DAYS", 60),
-		OSMAPIMaxFetch:         num("OSM_API_MAX_FETCH", 2000),
+		OSMAPIMaxFetch:         num("OSM_API_MAX_FETCH", 20000),
 		ControlToken:           env("CONTROL_TOKEN", ""),
 		Listen:                 env("LISTEN", ":8000"),
 		UserAgent:              env("USER_AGENT", "osm-updater/"+Version+" (+https://github.com/giopera/osm-updater)"),

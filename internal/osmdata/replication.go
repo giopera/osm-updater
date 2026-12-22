@@ -14,6 +14,7 @@ import (
 
 	"github.com/paulmach/osm"
 
+	"github.com/giopera/osm-updater/internal/filters"
 	"github.com/giopera/osm-updater/internal/netx"
 )
 
@@ -187,8 +188,11 @@ func (m Merged) Add(e *Element) {
 	m[elemKey{t, id}] = e
 }
 
-// ReadChange reads an osmChange document into m.
-func ReadChange(r io.Reader, m Merged) error {
+// ReadChange reads an osmChange document into m. Of the objects that match no
+// filter only the id, version and position are kept: a planet diff has
+// millions of them, and all that matters is whether they were tracked before.
+func ReadChange(r io.Reader, fs []filters.Filter, m Merged) error {
+	matches := func(t byte, tags osm.Tags) bool { return len(tags) > 0 && filters.MatchesAny(fs, t, tagMap(tags)) }
 	dec := xml.NewDecoder(r)
 	deleted := false
 	for {
@@ -213,17 +217,26 @@ func ReadChange(r io.Reader, m Merged) error {
 			if err := dec.DecodeElement(&n, &se); err != nil {
 				return err
 			}
+			if !matches('n', n.Tags) {
+				n = osm.Node{ID: n.ID, Version: n.Version, Lat: n.Lat, Lon: n.Lon}
+			}
 			m.Add(&Element{Deleted: deleted, Node: &n})
 		case "way":
 			var w osm.Way
 			if err := dec.DecodeElement(&w, &se); err != nil {
 				return err
 			}
+			if !matches('w', w.Tags) {
+				w = osm.Way{ID: w.ID, Version: w.Version}
+			}
 			m.Add(&Element{Deleted: deleted, Way: &w})
 		case "relation":
 			var rel osm.Relation
 			if err := dec.DecodeElement(&rel, &se); err != nil {
 				return err
+			}
+			if !matches('r', rel.Tags) {
+				rel = osm.Relation{ID: rel.ID, Version: rel.Version}
 			}
 			m.Add(&Element{Deleted: deleted, Relation: &rel})
 		}
@@ -243,7 +256,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 
 // Diff downloads one diff into m. It returns its compressed size, and
 // found=false if the diff does not exist (yet).
-func (s *Server) Diff(ctx context.Context, seq int64, m Merged) (size int64, found bool, err error) {
+func (s *Server) Diff(ctx context.Context, seq int64, fs []filters.Filter, m Merged) (size int64, found bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	resp, err := s.http.Get(ctx, s.URL+seqPath(seq)+".osc.gz", nil)
@@ -259,7 +272,7 @@ func (s *Server) Diff(ctx context.Context, seq int64, m Merged) (size int64, fou
 	if err != nil {
 		return 0, false, fmt.Errorf("diff %d: %w", seq, err)
 	}
-	if err := ReadChange(gz, m); err != nil {
+	if err := ReadChange(gz, fs, m); err != nil {
 		return 0, false, fmt.Errorf("diff %d: %w", seq, err)
 	}
 	return cr.n, true, nil
@@ -267,11 +280,11 @@ func (s *Server) Diff(ctx context.Context, seq int64, m Merged) (size int64, fou
 
 // ApplyDiffs downloads diffs from start on, until about maxBytes (compressed)
 // or the latest one. It returns the last sequence read, or -1 if none was available.
-func (s *Server) ApplyDiffs(ctx context.Context, start, latest, maxBytes int64, m Merged) (int64, error) {
+func (s *Server) ApplyDiffs(ctx context.Context, start, latest, maxBytes int64, fs []filters.Filter, m Merged) (int64, error) {
 	end := int64(-1)
 	var total int64
 	for seq := start; seq <= latest && total < maxBytes; seq++ {
-		n, found, err := s.Diff(ctx, seq, m)
+		n, found, err := s.Diff(ctx, seq, fs, m)
 		if err != nil && end >= 0 {
 			// Apply what was read; the next batch retries this diff.
 			slog.Warn("diff download failed, applying the batch so far", "sequence", seq, "error", err)

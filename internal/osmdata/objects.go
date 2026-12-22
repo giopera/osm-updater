@@ -193,6 +193,11 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 			FROM osm_in ORDER BY osm_type, osm_id, version DESC`); err != nil {
 			return 0, err
 		}
+		// Without statistics the planner expects few rows, and an import of a
+		// dense feature would scan a whole table once per row.
+		if _, err := tx.Exec(ctx, "ANALYZE osm_in, osm_new"); err != nil {
+			return 0, err
+		}
 		rows, err := tx.Query(ctx, `
 			DELETE FROM osmu.object s USING osm_new i
 			WHERE s.osm_type = i.osm_type AND s.osm_id = i.osm_id
@@ -204,11 +209,13 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 			return 0, err
 		}
 		b := cfg.RegionBBox
+		// ON CONFLICT, not NOT EXISTS: it always goes through the primary key,
+		// also while the statistics still say that the table is empty.
 		rows, err = tx.Query(ctx, `
 			INSERT INTO osmu.object (osm_type, osm_id, version, timestamp, tags, geom, point, nodes, updated_at)
 			SELECT osm_type, osm_id, version, ts, tags, geom, point, nodes, now() FROM osm_new i
 			WHERE osmu.in_region(point, $1, $2, $3, $4)
-			  AND NOT EXISTS (SELECT 1 FROM osmu.object s WHERE s.osm_type = i.osm_type AND s.osm_id = i.osm_id)
+			ON CONFLICT (osm_type, osm_id) DO NOTHING
 			RETURNING osm_type, osm_id, tags`, b[0], b[1], b[2], b[3])
 		inserted, err := collectChanges(rows, err, true)
 		if err != nil {

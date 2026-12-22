@@ -55,10 +55,31 @@ CREATE TABLE IF NOT EXISTS osmu.region (
 );
 CREATE INDEX IF NOT EXISTS region_geom_idx ON osmu.region USING gist (geom);
 
+-- The region cut into small pieces: testing a point against the whole border
+-- (tens of thousands of vertices) takes milliseconds, against a piece found by
+-- the index microseconds. Kept in step with osmu.region by a trigger.
+CREATE TABLE IF NOT EXISTS osmu.region_part (
+    geom geometry(Polygon, 4326) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS region_part_geom_idx ON osmu.region_part USING gist (geom);
+
+CREATE OR REPLACE FUNCTION osmu.split_region() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM osmu.region_part;
+    INSERT INTO osmu.region_part (geom)
+        SELECT (ST_Dump(ST_CollectionExtract(p, 3))).geom
+        FROM osmu.region r, LATERAL ST_Subdivide(r.geom, 128) AS p;
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER region_split AFTER INSERT OR UPDATE OR DELETE ON osmu.region
+    FOR EACH STATEMENT EXECUTE FUNCTION osmu.split_region();
+-- A region loaded by an earlier version has no pieces yet.
+UPDATE osmu.region SET id = id WHERE NOT EXISTS (SELECT 1 FROM osmu.region_part);
+
 CREATE OR REPLACE FUNCTION osmu.in_region(g geometry, minx float8, miny float8, maxx float8, maxy float8)
 RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT CASE
-        WHEN EXISTS (SELECT 1 FROM osmu.region) THEN EXISTS (SELECT 1 FROM osmu.region r WHERE ST_Intersects(r.geom, g))
+        WHEN EXISTS (SELECT 1 FROM osmu.region_part) THEN EXISTS (SELECT 1 FROM osmu.region_part r WHERE ST_Intersects(r.geom, g))
         ELSE g && ST_MakeEnvelope(minx, miny, maxx, maxy, 4326)
     END
 $$;
