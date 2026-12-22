@@ -201,7 +201,7 @@ func EnsureRegion(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) (
 			return fmt.Errorf("relation %d could not be assembled into a polygon", cfg.RegionRelation)
 		}
 		rows, err := tx.Query(ctx, `DELETE FROM osmu.object s WHERE NOT EXISTS
-			(SELECT 1 FROM osmu.region r WHERE ST_Intersects(r.geom, s.point))
+			(SELECT 1 FROM osmu.region_part r WHERE ST_Intersects(r.geom, s.point))
 			RETURNING s.osm_type, s.tags`)
 		if removed, err = collectChanges(rows, err, false); err != nil {
 			return err

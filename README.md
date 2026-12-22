@@ -37,9 +37,12 @@ run in their own stacks.
   planet hourly or daily diffs to catch up after long outages; a full re-import
   beyond `OSM_MAX_LAG_DAYS` and every `OSM_RESYNC_DAYS` to correct any drift.
   Ways and relations changed by a diff are fetched from the OSM API to get
-  their geometry, so subscriptions should be about sparse features (POIs,
-  charging stations, shops), not all roads or buildings: a batch needing more
-  than `OSM_API_MAX_FETCH` fetches is refused.
+  their geometry (ways 100 per request, with their nodes in bulk). A batch
+  needing more than `OSM_API_MAX_FETCH` (20,000) of them is split into smaller
+  ones. Dense features are fine (all parkings, street lamps, lit streets:
+  about a million objects in Italy), because each batch looks up only the
+  objects it contains; all buildings or all roads would still be too much for
+  the OSM API.
 - **Change tracking.** Each subscription has a `data_version` that grows every
   time one of its objects is added, changed or removed, and a `pg_notify` on
   the channel `osm_updater` with its name. Clients compare `data_version` with
@@ -116,7 +119,9 @@ curl -X POST http://osm-updater:8000/v1/nearby \
 ## Running (Docker)
 
 Requirements: Docker with the Compose plugin, about 6 GB of free disk (the
-Italy extract is about 2 GB and stays on disk with `KEEP_EXTRACT=true`), 2 GB of RAM.
+Italy extract is about 2.5 GB and stays on disk with `KEEP_EXTRACT=true`), and
+4 GB of RAM (importing dense features, such as all parkings or street lamps, or
+a long catch-up takes the updater to 1-2 GB for a few minutes).
 
 ```sh
 git clone https://github.com/giopera/osm-updater.git && cd osm-updater

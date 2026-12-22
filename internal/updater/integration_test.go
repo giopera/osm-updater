@@ -366,8 +366,19 @@ func TestReplicationAndRegion(t *testing.T) {
 	}
 	exec(t, ctx, pool, "UPDATE osmu.subscription SET status = 'catching_up'")
 
+	// Way 50 comes with diff 101. With no fetch allowed the batch 99-102 is cut
+	// in half, to 99-100; the next one cannot be cut below diff 101.
+	limit := cfg.OSMAPIMaxFetch
+	cfg.OSMAPIMaxFetch = 0
+	if res := must(osmdata.ReplicateOnce(ctx, cfg, pool)); res.CaughtUp || res.Applied != 2 {
+		t.Fatalf("%+v", res)
+	}
+	if _, err := osmdata.ReplicateOnce(ctx, cfg, pool); err == nil || !strings.Contains(err.Error(), "too broad") {
+		t.Fatal(err)
+	}
+	cfg.OSMAPIMaxFetch = limit
 	res := must(osmdata.ReplicateOnce(ctx, cfg, pool))
-	if !res.CaughtUp || res.Applied != 4 {
+	if !res.CaughtUp || res.Applied != 2 {
 		t.Fatalf("%+v", res)
 	}
 	rep := must(db.GetReplication(ctx, pool))

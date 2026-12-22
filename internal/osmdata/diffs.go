@@ -34,22 +34,19 @@ type candidate struct {
 
 // Collector collects the relevant changes of a (merged) replication diff.
 type Collector struct {
-	fs       []filters.Filter
-	known    map[Key]bool
-	wayNodes map[int64]bool
-	inBBox   func(lon, lat float64) bool
+	fs     []filters.Filter
+	known  map[Key]bool // the objects of the diff that are tracked already
+	inBBox func(lon, lat float64) bool
 
 	Upserts     []*Obj
 	Deletes     []Deletion
-	Fetch       map[Key]int // ways and relations needing their geometry from the OSM API
-	RegionNodes map[int64]bool
-	MovedNodes  map[int64]bool
+	Fetch       map[Key]int    // ways and relations needing their geometry from the OSM API
+	RegionNodes map[int64]bool // nodes created or changed inside the bounding box
 	ways, rels  []candidate
 }
 
-func NewCollector(fs []filters.Filter, known map[Key]bool, wayNodes map[int64]bool, inBBox func(lon, lat float64) bool) *Collector {
-	return &Collector{fs: fs, known: known, wayNodes: wayNodes, inBBox: inBBox,
-		Fetch: map[Key]int{}, RegionNodes: map[int64]bool{}, MovedNodes: map[int64]bool{}}
+func NewCollector(fs []filters.Filter, known map[Key]bool, inBBox func(lon, lat float64) bool) *Collector {
+	return &Collector{fs: fs, known: known, inBBox: inBBox, Fetch: map[Key]int{}, RegionNodes: map[int64]bool{}}
 }
 
 // Apply processes the merged diff: nodes, then ways, then relations, by id.
@@ -88,9 +85,6 @@ func (c *Collector) node(n *osm.Node, deleted bool) {
 	in := c.inBBox(n.Lon, n.Lat)
 	if in {
 		c.RegionNodes[key.ID] = true
-		if c.wayNodes[key.ID] {
-			c.MovedNodes[key.ID] = true
-		}
 	}
 	tags := tagMap(n.Tags)
 	if filters.MatchesAny(c.fs, 'n', tags) {
@@ -167,6 +161,7 @@ func (c *Collector) finish() {
 type apiElement struct {
 	Type      string            `json:"type"`
 	ID        int64             `json:"id"`
+	Visible   *bool             `json:"visible"` // false: deleted (multi-fetch only)
 	Version   int               `json:"version"`
 	Timestamp string            `json:"timestamp"`
 	Lat       *float64          `json:"lat"`
@@ -366,70 +361,38 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 		return &ReplicateResult{Granularity: gran, LagS: lag.Seconds(), CaughtUp: true}, nil
 	}
 
-	known, wayNodes, err := loadKnown(ctx, pool)
-	if err != nil {
-		return nil, err
-	}
-	merged := Merged{}
-	end, err := server.ApplyDiffs(ctx, start, latest.Seq, int64(cfg.OSMMaxBatchMB)<<20, merged)
-	if err != nil {
-		return nil, err
-	}
-	if end < 0 {
-		return nil, fmt.Errorf("no diffs applied from sequence %d", start)
-	}
-	col := NewCollector(fs, known, wayNodes, cfg.InBBox)
-	col.Apply(merged)
-
-	// Ways whose nodes moved: refresh their geometry too.
-	if len(col.MovedNodes) > 0 {
-		moved := make([]int64, 0, len(col.MovedNodes))
-		for id := range col.MovedNodes {
-			moved = append(moved, id)
-		}
-		rows, err := pool.Query(ctx, "SELECT osm_id, version FROM osmu.object WHERE osm_type = 'w' AND nodes && $1::bigint[]", moved)
+	var col *Collector
+	var end int64
+	for to := latest.Seq; ; {
+		merged := Merged{}
+		end, err = server.ApplyDiffs(ctx, start, to, int64(cfg.OSMMaxBatchMB)<<20, fs, merged)
 		if err != nil {
 			return nil, err
 		}
-		var id int64
-		var ver int
-		_, err = pgx.ForEachRow(rows, []any{&id, &ver}, func() error {
-			if _, ok := col.Fetch[Key{'w', id}]; !ok {
-				col.Fetch[Key{'w', id}] = ver
-			}
-			return nil
-		})
-		if err != nil {
+		if end < 0 {
+			return nil, fmt.Errorf("no diffs applied from sequence %d", start)
+		}
+		if col, err = collect(ctx, pool, cfg, fs, merged); err != nil {
 			return nil, err
 		}
-	}
-
-	if len(col.Fetch) > cfg.OSMAPIMaxFetch {
-		return nil, fmt.Errorf("%d ways/relations to fetch from the OSM API in one batch (limit OSM_API_MAX_FETCH=%d): a subscription is too broad",
-			len(col.Fetch), cfg.OSMAPIMaxFetch)
+		if len(col.Fetch) <= cfg.OSMAPIMaxFetch {
+			break
+		}
+		if end <= start {
+			return nil, fmt.Errorf("%d ways/relations to fetch from the OSM API for one diff (limit OSM_API_MAX_FETCH=%d): a subscription is too broad",
+				len(col.Fetch), cfg.OSMAPIMaxFetch)
+		}
+		// Too much for one batch: take fewer diffs, the rest follows in the next ones.
+		to = start + (end-start)/2
+		slog.Info("replication: smaller batch", "to_fetch", len(col.Fetch), "from", start, "to", to)
 	}
 	upserts, deletes := col.Upserts, col.Deletes
-	keys := make([]Key, 0, len(col.Fetch))
-	for k := range col.Fetch {
-		keys = append(keys, k)
+	fetched, gone, err := FetchObjects(ctx, cl, cfg, fs, col.Fetch)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(keys, func(a, b Key) int { return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.ID, b.ID)) })
-	for _, k := range keys {
-		obj, gone, err := FetchFull(ctx, cl, cfg, fs, k)
-		if err != nil {
-			return nil, err
-		}
-		if gone {
-			deletes = append(deletes, Deletion{k.Type, k.ID, Gone})
-		} else if obj != nil {
-			upserts = append(upserts, obj)
-		}
-		select { // be gentle with the OSM API
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	upserts = append(upserts, fetched...)
+	deletes = append(deletes, gone...)
 
 	newTS := ts
 	if info, err := server.State(ctx, end); err == nil && info != nil {
@@ -460,30 +423,69 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 		LagS: now.Sub(newTS).Seconds(), CaughtUp: caughtUp}, nil
 }
 
-func loadKnown(ctx context.Context, pool *pgxpool.Pool) (map[Key]bool, map[int64]bool, error) {
+// collect finds the relevant changes of a merged diff. Only the objects of the
+// diff are looked up in the database, however many are tracked.
+func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []filters.Filter, merged Merged) (*Collector, error) {
+	known, err := loadKnown(ctx, pool, merged)
+	if err != nil {
+		return nil, err
+	}
+	col := NewCollector(fs, known, cfg.InBBox)
+	col.Apply(merged)
+	// Ways whose nodes moved: refresh their geometry too.
+	changed := make([]int64, 0, len(col.RegionNodes))
+	for id := range col.RegionNodes {
+		changed = append(changed, id)
+	}
+	slices.Sort(changed)
+	for ids := range slices.Chunk(changed, lookupChunk) {
+		// One index lookup per node (OFFSET 0 keeps it that way): a single
+		// `nodes && <thousands of ids>` takes a thousand times longer.
+		rows, err := pool.Query(ctx, `SELECT DISTINCT w.osm_id, w.version FROM unnest($1::bigint[]) AS n,
+			LATERAL (SELECT osm_id, version FROM osmu.object WHERE osm_type = 'w' AND nodes && ARRAY[n] OFFSET 0) w`, ids)
+		if err != nil {
+			return nil, err
+		}
+		var id int64
+		var ver int
+		if _, err := pgx.ForEachRow(rows, []any{&id, &ver}, func() error {
+			if _, ok := col.Fetch[Key{'w', id}]; !ok {
+				col.Fetch[Key{'w', id}] = ver
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return col, nil
+}
+
+// lookupChunk is how many ids are looked up in the database per query.
+const lookupChunk = 5000
+
+// loadKnown returns which objects of the diff are tracked.
+func loadKnown(ctx context.Context, pool *pgxpool.Pool, merged Merged) (map[Key]bool, error) {
+	byType := map[byte][]int64{}
+	for _, e := range merged {
+		t, id, _ := e.key()
+		byType[t] = append(byType[t], id)
+	}
 	known := map[Key]bool{}
-	rows, err := pool.Query(ctx, "SELECT osm_type, osm_id FROM osmu.object")
-	if err != nil {
-		return nil, nil, err
+	for t, all := range byType {
+		slices.Sort(all)
+		for ids := range slices.Chunk(all, lookupChunk) {
+			rows, err := pool.Query(ctx, "SELECT osm_id FROM osmu.object WHERE osm_type = $1 AND osm_id = ANY($2::bigint[])", string(t), ids)
+			if err != nil {
+				return nil, err
+			}
+			var id int64
+			if _, err := pgx.ForEachRow(rows, []any{&id}, func() error {
+				known[Key{t, id}] = true
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
-	var t string
-	var id int64
-	if _, err := pgx.ForEachRow(rows, []any{&t, &id}, func() error {
-		known[Key{t[0], id}] = true
-		return nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	wayNodes := map[int64]bool{}
-	rows, err = pool.Query(ctx, "SELECT DISTINCT unnest(nodes) FROM osmu.object WHERE nodes IS NOT NULL")
-	if err != nil {
-		return nil, nil, err
-	}
-	if _, err := pgx.ForEachRow(rows, []any{&id}, func() error {
-		wayNodes[id] = true
-		return nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	return known, wayNodes, nil
+	return known, nil
 }

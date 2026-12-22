@@ -57,12 +57,11 @@ func TestCollector(t *testing.T) {
 	}
 	defer f.Close()
 	m := Merged{}
-	if err := ReadChange(f, m); err != nil {
+	if err := ReadChange(f, testFilters, m); err != nil {
 		t.Fatal(err)
 	}
 	bbox := func(lon, lat float64) bool { return 6.6 <= lon && lon <= 18.8 && 35.2 <= lat && lat <= 47.1 }
-	c := NewCollector(testFilters, map[Key]bool{{'n', 1}: true, {'w', 10}: true, {'n', 9}: true},
-		map[int64]bool{2: true, 3: true, 4: true}, bbox)
+	c := NewCollector(testFilters, map[Key]bool{{'n', 1}: true, {'w', 10}: true, {'n', 9}: true}, bbox)
 	c.Apply(m)
 	if len(c.Upserts) != 1 || c.Upserts[0].ID != 7 { // Paris skipped; node 9 created then deleted
 		t.Fatalf("upserts %v", c.Upserts)
@@ -71,8 +70,8 @@ func TestCollector(t *testing.T) {
 	if !slices.Equal(c.Deletes, want) {
 		t.Fatalf("deletes %v", c.Deletes)
 	}
-	if len(c.MovedNodes) != 1 || !c.MovedNodes[3] {
-		t.Fatalf("moved %v", c.MovedNodes)
+	if !c.RegionNodes[3] || c.RegionNodes[8] {
+		t.Fatalf("region nodes %v", c.RegionNodes)
 	}
 	if _, ok := c.Fetch[Key{'w', 11}]; !ok {
 		t.Fatalf("fetch %v", c.Fetch)
@@ -151,5 +150,50 @@ func TestExtractOutdated(t *testing.T) {
 	cfg.OSMExtractURL = srv.URL + "/missing.osm.pbf"
 	if extractOutdated(context.Background(), cfg, cl, pbf) {
 		t.Error("outdated without a published time")
+	}
+}
+
+func TestFetchObjects(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		asked = append(asked, r.URL.RequestURI())
+		switch r.URL.RequestURI() {
+		case "/ways.json?ways=1,2,3":
+			fmt.Fprint(w, `{"elements":[
+				{"type":"way","id":1,"version":4,"timestamp":"2026-12-18T08:00:00Z","nodes":[11,12,13,11],"tags":{"amenity":"charging_station"}},
+				{"type":"way","id":2,"version":2,"visible":false},
+				{"type":"way","id":3,"version":5,"nodes":[11,12],"tags":{"highway":"service"}}]}`)
+		case "/nodes.json?nodes=11,12,13":
+			fmt.Fprint(w, `{"elements":[{"type":"node","id":11,"lat":45,"lon":9},{"type":"node","id":12,"lat":45,"lon":9.2},{"type":"node","id":13,"lat":45.2,"lon":9.2}]}`)
+		case "/relation/7/full.json":
+			fmt.Fprint(w, `{"elements":[{"type":"node","id":11,"lat":45,"lon":9},
+				{"type":"relation","id":7,"version":1,"members":[{"type":"node","ref":11}],"tags":{"amenity":"charging_station"}}]}`)
+		default: // 404: ways.json with an unknown id, and that way itself
+			w.WriteHeader(stdhttp.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	cfg := &config.Config{OSMAPIURL: srv.URL}
+	cl := netx.New("test")
+
+	objs, gone, err := FetchObjects(context.Background(), cl, cfg, testFilters, map[Key]int{{'w', 1}: 4, {'w', 2}: 1, {'w', 3}: 5, {'r', 7}: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objs) != 2 || objs[0].WKT() != "POLYGON((9 45,9.2 45,9.2 45.2,9 45))" || objs[0].Version != 4 || objs[0].Timestamp == nil ||
+		objs[1].Type != 'r' || objs[1].Lat != 45 {
+		t.Fatalf("objects %+v", objs)
+	}
+	if want := []Deletion{{'w', 2, Gone}, {'w', 3, Gone}}; !slices.Equal(gone, want) {
+		t.Fatalf("gone %v", gone)
+	}
+	if len(asked) != 3 {
+		t.Fatalf("requests %v", asked)
+	}
+
+	// An id the API does not know fails the bulk request: they are asked one by one.
+	objs, gone, err = FetchObjects(context.Background(), cl, cfg, testFilters, map[Key]int{{'w', 99}: 1})
+	if err != nil || len(objs) != 0 || !slices.Equal(gone, []Deletion{{'w', 99, Gone}}) {
+		t.Fatalf("%v %v %v", objs, gone, err)
 	}
 }
