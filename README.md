@@ -25,6 +25,10 @@ run in their own stacks.
   every object matched by at least one subscription, inside the region, in one
   table (`osmu.object`), and makes a view per subscription,
   `osm_feeds.<name>`, with only its objects.
+- **Areas.** By default a relation is only a point, which is enough for shops
+  and stations. A subscription with `"areas": true` (parks, protected areas,
+  municipalities) also gets the polygon of its `multipolygon` and `boundary`
+  relations, in the column `area` of its view.
 - **Import.** A new subscription whose filters are not already covered by
   another one is imported from the regional extract (kept on disk, refreshed
   weekly), then brought up to date by the diffs. The extract is read in three
@@ -61,6 +65,12 @@ run in their own stacks.
 | `geom` | Point for nodes; LineString for ways, or Polygon when closed; a representative point for relations |
 | `point` | A representative point for every object (mean of the unique nodes for ways), with a GiST index |
 | `updated_at` | When the updater last wrote the row |
+| `area` | Only with `areas`: MultiPolygon of closed ways and of `multipolygon` and `boundary` relations; NULL for anything else and for boundaries that are not closed. Polygons of ways are as mapped, so they can be invalid (`ST_MakeValid`) |
+
+The polygon of a relation is refreshed when the relation or one of its member
+ways gets a new version. When only nodes of a member way are moved, it is
+corrected by the next full import (`OSM_RESYNC_DAYS`). Members that are
+relations themselves are not followed.
 
 Subscriptions and the replication position are readable too:
 `osmu.subscription` (name, filters, status, data_version, changed_at) and
@@ -74,7 +84,7 @@ published on the host. When `CONTROL_TOKEN` is set, requests need
 
 | Endpoint | |
 | --- | --- |
-| `PUT /v1/subscriptions/{name}` | Create or change a subscription. Body: `{"filters": [...], "description": "..."}`. Idempotent: clients can call it at every start. Returns the view name and the status. |
+| `PUT /v1/subscriptions/{name}` | Create or change a subscription. Body: `{"filters": [...], "description": "...", "areas": false}` (only `filters` is required). Idempotent: clients can call it at every start. Returns the view name and the status. |
 | `GET /v1/subscriptions`, `GET /v1/subscriptions/{name}` | Status, `data_version`, filters |
 | `DELETE /v1/subscriptions/{name}` | Drop the subscription and its view; objects no other subscription needs are removed |
 | `POST /v1/nearby` | Objects near some points, read from the extract on disk (see below) |

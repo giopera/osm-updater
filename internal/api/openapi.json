@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OSM updater",
-    "version": "0.2.0",
+    "version": "0.4.0",
     "description": "Ask the updater to keep a set of OpenStreetMap features up to date in PostGIS. Read them from the view `osm_feeds.<name>`. When CONTROL_TOKEN is set, the /v1/subscriptions and /v1/nearby routes need `Authorization: Bearer <token>`."
   },
   "components": {
@@ -18,7 +18,8 @@
             "description": "osmium tags-filter expressions: [nwr/]key[=value[,value...]]",
             "examples": [["nwr/amenity=charging_station", "nwr/man_made=charge_point"]]
           },
-          "description": {"type": ["string", "null"], "maxLength": 500}
+          "description": {"type": ["string", "null"], "maxLength": 500},
+          "areas": {"type": ["boolean", "null"], "description": "true: the view also has a column `area` with the polygon of closed ways and of multipolygon and boundary relations. Omitted: unchanged (false for a new subscription)."}
         }
       },
       "Subscription": {
@@ -28,6 +29,7 @@
           "view": {"type": "string", "description": "osm_feeds.<name>"},
           "filters": {"type": "array", "items": {"type": "string"}},
           "description": {"type": ["string", "null"]},
+          "areas": {"type": "boolean"},
           "status": {"type": "string", "enum": ["backfill", "catching_up", "ready"]},
           "created_at": {"type": "string", "format": "date-time"},
           "updated_at": {"type": "string", "format": "date-time"},

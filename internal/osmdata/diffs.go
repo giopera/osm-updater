@@ -171,12 +171,13 @@ type apiElement struct {
 	Members   []struct {
 		Type string `json:"type"`
 		Ref  int64  `json:"ref"`
+		Role string `json:"role"`
 	} `json:"members"`
 }
 
 // FetchFull fetches a way or relation with its geometry from the OSM API.
 // gone is true if it was deleted or no longer matches; obj is nil without geometry.
-func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []filters.Filter, k Key) (obj *Obj, gone bool, err error) {
+func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, areaFilters []filters.Filter, k Key) (obj *Obj, gone bool, err error) {
 	name := map[byte]string{'w': "way", 'r': "relation"}[k.Type]
 	b, err := cl.Bytes(ctx, fmt.Sprintf("%s/%s/%d/full.json", cfg.OSMAPIURL, name, k.ID), time.Minute)
 	if netx.IsStatus(err, http.StatusNotFound, http.StatusGone) {
@@ -230,6 +231,7 @@ func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []fi
 		o.Nodes = me.Nodes
 		c, ok = mean(o.Coords)
 	} else {
+		area := isArea(areaFilters, me.Tags)
 		var pts []Point
 		for _, m := range me.Members {
 			if m.Type == "node" {
@@ -245,6 +247,10 @@ func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []fi
 				}
 				if p, found := mean(wc); found {
 					pts = append(pts, p)
+				}
+				if area && boundaryRole(m.Role) {
+					o.Members = append(o.Members, m.Ref)
+					o.Lines = append(o.Lines, wc)
 				}
 			}
 		}
@@ -293,7 +299,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 	if err != nil {
 		return nil, err
 	}
-	fs := subs.AllFilters(all)
+	fs, areaFilters := subs.AllFilters(all), subs.AreaFilters(all)
 	ts, err := db.ParseISO(state.Timestamp)
 	if err != nil {
 		return nil, fmt.Errorf("replication timestamp: %w", err)
@@ -372,7 +378,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 		if end < 0 {
 			return nil, fmt.Errorf("no diffs applied from sequence %d", start)
 		}
-		if col, err = collect(ctx, pool, cfg, fs, merged); err != nil {
+		if col, err = collect(ctx, pool, cfg, fs, len(areaFilters) > 0, merged); err != nil {
 			return nil, err
 		}
 		if len(col.Fetch) <= cfg.OSMAPIMaxFetch {
@@ -387,7 +393,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 		slog.Info("replication: smaller batch", "to_fetch", len(col.Fetch), "from", start, "to", to)
 	}
 	upserts, deletes := col.Upserts, col.Deletes
-	fetched, gone, err := FetchObjects(ctx, cl, cfg, fs, col.Fetch)
+	fetched, gone, err := FetchObjects(ctx, cl, cfg, fs, areaFilters, col.Fetch)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +431,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 
 // collect finds the relevant changes of a merged diff. Only the objects of the
 // diff are looked up in the database, however many are tracked.
-func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []filters.Filter, merged Merged) (*Collector, error) {
+func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []filters.Filter, areas bool, merged Merged) (*Collector, error) {
 	known, err := loadKnown(ctx, pool, merged)
 	if err != nil {
 		return nil, err
@@ -451,6 +457,35 @@ func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []f
 		if _, err := pgx.ForEachRow(rows, []any{&id, &ver}, func() error {
 			if _, ok := col.Fetch[Key{'w', id}]; !ok {
 				col.Fetch[Key{'w', id}] = ver
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if !areas {
+		return col, nil
+	}
+	// Area relations whose member ways changed (split, rerouted, deleted):
+	// refresh their polygon, although the relation itself has no new version.
+	var ways []int64
+	for _, e := range merged {
+		if e.Way != nil {
+			ways = append(ways, int64(e.Way.ID))
+		}
+	}
+	slices.Sort(ways)
+	for ids := range slices.Chunk(ways, lookupChunk) {
+		rows, err := pool.Query(ctx, `SELECT DISTINCT r.osm_id, r.version FROM unnest($1::bigint[]) AS n,
+			LATERAL (SELECT osm_id, version FROM osmu.object WHERE members && ARRAY[n] OFFSET 0) r`, ids)
+		if err != nil {
+			return nil, err
+		}
+		var id int64
+		var ver int
+		if _, err := pgx.ForEachRow(rows, []any{&id, &ver}, func() error {
+			if _, ok := col.Fetch[Key{'r', id}]; !ok {
+				col.Fetch[Key{'r', id}] = ver
 			}
 			return nil
 		}); err != nil {

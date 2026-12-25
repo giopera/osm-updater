@@ -112,8 +112,9 @@ func run(ctx context.Context, open opener, p pass, each func(osm.Object)) error 
 //
 // Three reads of the file, relations, then ways, then nodes, each one
 // collecting what the next needs: the member ways of matching relations, the
-// nodes of the ways. Only those are kept in memory.
-func ReadExtract(ctx context.Context, open opener, fs []filters.Filter) ([]*Obj, error) {
+// nodes of the ways. Only those are kept in memory. Relations that match
+// areaFilters also get the ways of their boundary.
+func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Filter) ([]*Obj, error) {
 	type rel struct {
 		obj     *Obj
 		members osm.Members
@@ -203,7 +204,9 @@ func ReadExtract(ctx context.Context, open opener, fs []filters.Filter) ([]*Obj,
 		return c
 	}
 	wayPts := map[int64]Point{}
+	wayNodes := otherWays // plus the ways that match themselves
 	for _, w := range ways {
+		wayNodes[w.ID] = w.Nodes
 		w.Coords = coords(w.Nodes)
 		c, ok := mean(w.Coords)
 		if !ok {
@@ -213,18 +216,26 @@ func ReadExtract(ctx context.Context, open opener, fs []filters.Filter) ([]*Obj,
 		wayPts[w.ID] = c
 		out = append(out, w)
 	}
-	for id, ids := range otherWays {
+	for id, ids := range wayNodes {
+		if _, done := wayPts[id]; done {
+			continue
+		}
 		if c, ok := mean(coords(ids)); ok {
 			wayPts[id] = c
 		}
 	}
 	for _, r := range rels {
+		area := isArea(areaFilters, r.obj.Tags)
 		var pts []Point
 		for _, m := range r.members {
 			switch m.Type {
 			case osm.TypeWay:
 				if p, ok := wayPts[m.Ref]; ok {
 					pts = append(pts, p)
+				}
+				if ids, ok := wayNodes[m.Ref]; ok && area && boundaryRole(m.Role) {
+					r.obj.Members = append(r.obj.Members, m.Ref)
+					r.obj.Lines = append(r.obj.Lines, coords(ids))
 				}
 			case osm.TypeNode:
 				if p, ok := loc[m.Ref]; ok {
@@ -416,7 +427,7 @@ func ImportExtract(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, 
 		}
 	}
 
-	objs, err := ReadExtract(ctx, pbfOpener(pbf), fs)
+	objs, err := ReadExtract(ctx, pbfOpener(pbf), fs, subs.AreaFilters(all))
 	if err != nil {
 		return nil, err
 	}

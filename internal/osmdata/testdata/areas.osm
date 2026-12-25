@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+ <node id="1" version="1" lat="45.0" lon="9.0"/>
+ <node id="2" version="1" lat="45.0" lon="10.0"/>
+ <node id="3" version="1" lat="46.0" lon="10.0"/>
+ <node id="4" version="1" lat="46.0" lon="9.0"/>
+ <node id="5" version="1" lat="45.4" lon="9.4"/>
+ <node id="6" version="1" lat="45.4" lon="9.6"/>
+ <node id="7" version="1" lat="45.6" lon="9.6"/>
+ <way id="20" version="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/></way>
+ <way id="21" version="1"><nd ref="3"/><nd ref="4"/><nd ref="1"/><tag k="boundary" v="protected_area"/></way>
+ <way id="22" version="1"><nd ref="5"/><nd ref="6"/><nd ref="7"/><nd ref="5"/></way>
+ <way id="23" version="1"><nd ref="1"/><nd ref="7"/></way>
+ <relation id="30" version="1"><member type="way" ref="20" role="outer"/><member type="way" ref="21" role="outer"/>
+   <member type="way" ref="22" role="inner"/><member type="way" ref="23" role="subarea"/>
+   <tag k="type" v="boundary"/><tag k="boundary" v="protected_area"/></relation>
+ <relation id="31" version="1"><member type="way" ref="22" role="outer"/><tag k="type" v="multipolygon"/><tag k="amenity" v="charging_station"/></relation>
+ <relation id="32" version="1"><member type="way" ref="22" role=""/><tag k="type" v="site"/><tag k="boundary" v="protected_area"/></relation>
+</osm>

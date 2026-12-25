@@ -133,6 +133,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 type subscriptionIn struct {
 	Filters     []string `json:"filters"`
 	Description *string  `json:"description"`
+	Areas       *bool    `json:"areas"`
 }
 
 // put creates or changes a subscription. Idempotent: clients call it at every start.
@@ -153,7 +154,7 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 	}
 	c, cancel := ctx(r)
 	defer cancel()
-	sub, err := subs.Upsert(c, s.Pool, r.PathValue("name"), in.Filters, in.Description)
+	sub, err := subs.Put(c, s.Pool, r.PathValue("name"), subs.Spec{Filters: in.Filters, Description: in.Description, Areas: in.Areas})
 	if errors.Is(err, subs.ErrInvalid) {
 		detail(w, 422, strings.TrimPrefix(err.Error(), subs.ErrInvalid.Error()+": "))
 		return

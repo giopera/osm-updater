@@ -37,7 +37,8 @@ func pause(ctx context.Context) error {
 // geometry, from the OSM API. Ways are fetched in bulk, with one more round for
 // their nodes; relations one by one. It returns the objects that match the
 // filters, and a deletion for those that are gone or no longer match.
-func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []filters.Filter, want map[Key]int) ([]*Obj, []Deletion, error) {
+// Relations that match areaFilters come with the ways of their boundary.
+func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, areaFilters []filters.Filter, want map[Key]int) ([]*Obj, []Deletion, error) {
 	var ways []int64
 	var single []Key
 	for k := range want {
@@ -117,7 +118,7 @@ func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs [
 
 	slices.SortFunc(single, func(a, b Key) int { return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.ID, b.ID)) })
 	for _, k := range single {
-		obj, isGone, err := FetchFull(ctx, cl, cfg, fs, k)
+		obj, isGone, err := FetchFull(ctx, cl, cfg, fs, areaFilters, k)
 		if err != nil {
 			return nil, nil, err
 		}
