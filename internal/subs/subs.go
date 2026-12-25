@@ -42,6 +42,7 @@ type Subscription struct {
 	View        string     `json:"view"`
 	Filters     []string   `json:"filters"`
 	Description *string    `json:"description"`
+	Areas       bool       `json:"areas"` // the view has the polygons of relations too
 	Status      string     `json:"status"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
@@ -53,12 +54,12 @@ type Subscription struct {
 // Parsed returns the subscription's filters.
 func (s *Subscription) Parsed() []filters.Filter { return filters.MustParseAll(s.Filters) }
 
-const cols = "name, filters, description, status, created_at, updated_at, ready_at, data_version, changed_at"
+const cols = "name, filters, description, areas, status, created_at, updated_at, ready_at, data_version, changed_at"
 
 func scan(row pgx.Row) (*Subscription, error) {
 	var s Subscription
 	var raw []byte
-	if err := row.Scan(&s.Name, &raw, &s.Description, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ReadyAt,
+	if err := row.Scan(&s.Name, &raw, &s.Description, &s.Areas, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ReadyAt,
 		&s.DataVersion, &s.ChangedAt); err != nil {
 		return nil, err
 	}
@@ -105,15 +106,34 @@ func AllFilters(ss []*Subscription) []filters.Filter {
 	return filters.Union(lists...)
 }
 
+// AreaFilters is the union of the filters of the subscriptions that want the
+// polygons of relations.
+func AreaFilters(ss []*Subscription) []filters.Filter {
+	return AllFilters(filterBy(ss, func(s *Subscription) bool { return s.Areas }))
+}
+
 func viewIdent(name string) string { return pgx.Identifier{"osm_feeds", name}.Sanitize() }
 
-func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter) error {
+func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter, areas bool) error {
 	view := viewIdent(name)
+	if !areas {
+		// CREATE OR REPLACE VIEW cannot remove a column: once there, it stays.
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute
+			WHERE attrelid = to_regclass($1) AND attname = 'area' AND NOT attisdropped)`, view).Scan(&areas); err != nil {
+			return err
+		}
+	}
+	area := ""
+	if areas {
+		area = `,
+		       (CASE WHEN osm_type = 'r' THEN area
+		             WHEN GeometryType(geom) = 'POLYGON' THEN ST_Multi(geom) END)::geometry(MultiPolygon, 4326) AS area`
+	}
 	for _, stmt := range []string{
 		// Replaced in place, not dropped: client programs build their own
 		// views on top of it, which DROP VIEW would refuse to break.
 		"CREATE OR REPLACE VIEW " + view + ` AS
-        SELECT osm_type, osm_id, version, timestamp, tags, geom, point, updated_at
+        SELECT osm_type, osm_id, version, timestamp, tags, geom, point, updated_at` + area + `
         FROM osmu.object WHERE ` + filters.Where(fs),
 		"GRANT SELECT ON " + view + " TO osm_reader",
 	} {
@@ -131,6 +151,12 @@ func Prune(ctx context.Context, tx pgx.Tx) (int64, error) {
 		return 0, err
 	}
 	tag, err := tx.Exec(ctx, "DELETE FROM osmu.object WHERE NOT COALESCE("+filters.Where(AllFilters(ss))+", false)")
+	if err != nil {
+		return 0, err
+	}
+	// Polygons no subscription asks for any more.
+	_, err = tx.Exec(ctx, "UPDATE osmu.object SET area = NULL, members = NULL WHERE members IS NOT NULL AND NOT COALESCE("+
+		filters.Where(AreaFilters(ss))+", false)")
 	return tag.RowsAffected(), err
 }
 
@@ -144,9 +170,23 @@ func filterBy(ss []*Subscription, keep func(*Subscription) bool) []*Subscription
 	return out
 }
 
-// Upsert creates or changes a subscription. Its data is ready at once when
-// other ready subscriptions already cover its filters; otherwise it is imported.
+// Spec is what a client asks for. A nil Description or Areas keeps the
+// current value (Areas is off for a new subscription).
+type Spec struct {
+	Filters     []string
+	Description *string
+	Areas       *bool
+}
+
+// Upsert creates or changes a subscription, without touching its Areas.
 func Upsert(ctx context.Context, q db.Q, name string, exprs []string, description *string) (*Subscription, error) {
+	return Put(ctx, q, name, Spec{Filters: exprs, Description: description})
+}
+
+// Put creates or changes a subscription. Its data is ready at once when
+// other ready subscriptions already cover it; otherwise it is imported.
+func Put(ctx context.Context, q db.Q, name string, spec Spec) (*Subscription, error) {
+	exprs, description := spec.Filters, spec.Description
 	if !NameRE.MatchString(name) {
 		return nil, fmt.Errorf("%w: name must match ^[a-z][a-z0-9_]{0,47}$", ErrInvalid)
 	}
@@ -173,14 +213,18 @@ func Upsert(ctx context.Context, q db.Q, name string, exprs []string, descriptio
 	if err != nil {
 		return nil, err
 	}
-	if old != nil && slices.Equal(sortedCopy(old.Filters), canon) {
+	areas := old != nil && old.Areas
+	if spec.Areas != nil {
+		areas = *spec.Areas
+	}
+	if old != nil && old.Areas == areas && slices.Equal(sortedCopy(old.Filters), canon) {
 		if description != nil && (old.Description == nil || *description != *old.Description) {
 			if _, err := tx.Exec(ctx, "UPDATE osmu.subscription SET description = $1, updated_at = now() WHERE name = $2",
 				*description, name); err != nil {
 				return nil, err
 			}
 		}
-		if err := createView(ctx, tx, name, parsed); err != nil { // cheap; repairs a dropped view
+		if err := createView(ctx, tx, name, parsed, areas); err != nil { // cheap; repairs a dropped view
 			return nil, err
 		}
 	} else {
@@ -192,6 +236,9 @@ func Upsert(ctx context.Context, q db.Q, name string, exprs []string, descriptio
 		have := filterBy(all, func(s *Subscription) bool { return s.Name != name })
 		if old != nil {
 			have = append(have, old)
+		}
+		if areas { // only a subscription with areas has the polygons
+			have = filterBy(have, func(s *Subscription) bool { return s.Areas })
 		}
 		rep, err := db.GetReplication(ctx, tx)
 		if err != nil {
@@ -205,16 +252,16 @@ func Upsert(ctx context.Context, q db.Q, name string, exprs []string, descriptio
 		}
 		canonJSON, _ := json.Marshal(canon)
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO osmu.subscription (name, filters, description, status, ready_at)
-			VALUES ($1, $2::jsonb, $3, $4, CASE WHEN $4 = 'ready' THEN now() END)
+			INSERT INTO osmu.subscription (name, filters, description, areas, status, ready_at)
+			VALUES ($1, $2::jsonb, $3, $5, $4, CASE WHEN $4 = 'ready' THEN now() END)
 			ON CONFLICT (name) DO UPDATE SET filters = EXCLUDED.filters,
 				description = COALESCE(EXCLUDED.description, osmu.subscription.description),
-				status = EXCLUDED.status, ready_at = EXCLUDED.ready_at, updated_at = now(),
+				areas = EXCLUDED.areas, status = EXCLUDED.status, ready_at = EXCLUDED.ready_at, updated_at = now(),
 				data_version = osmu.subscription.data_version + 1, changed_at = now()`,
-			name, string(canonJSON), description, status); err != nil {
+			name, string(canonJSON), description, status, areas); err != nil {
 			return nil, err
 		}
-		if err := createView(ctx, tx, name, parsed); err != nil {
+		if err := createView(ctx, tx, name, parsed, areas); err != nil {
 			return nil, err
 		}
 		removed, err := Prune(ctx, tx)
@@ -225,7 +272,7 @@ func Upsert(ctx context.Context, q db.Q, name string, exprs []string, descriptio
 		if old != nil {
 			verb = "changed"
 		}
-		slog.Info("subscription "+verb, "name", name, "filters", strings.Join(canon, ", "), "status", status,
+		slog.Info("subscription "+verb, "name", name, "filters", strings.Join(canon, ", "), "areas", areas, "status", status,
 			"objects_no_longer_needed", removed)
 	}
 	if err := tx.Commit(ctx); err != nil {

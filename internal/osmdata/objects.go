@@ -24,6 +24,7 @@ import (
 	"github.com/paulmach/osm"
 
 	"github.com/giopera/osm-updater/internal/config"
+	"github.com/giopera/osm-updater/internal/filters"
 	"github.com/giopera/osm-updater/internal/subs"
 )
 
@@ -37,8 +38,10 @@ type Obj struct {
 	Version   int
 	Lon, Lat  float64 // representative point
 	Tags      map[string]string
-	Nodes     []int64 // ways: node ids
-	Coords    []Point // ways: geometry, in node order
+	Nodes     []int64   // ways: node ids
+	Coords    []Point   // ways: geometry, in node order
+	Members   []int64   // area relations: ids of the ways of the boundary
+	Lines     [][]Point // area relations: geometry of those ways
 	Timestamp *time.Time
 }
 
@@ -73,6 +76,45 @@ func (o *Obj) WKT() string {
 	}
 	return "POINT(" + ff(o.Lon) + " " + ff(o.Lat) + ")"
 }
+
+// AreaWKT is the boundary of an area relation as a MultiLineString, which
+// osmu.build_area turns into a polygon; nil for any other object.
+func (o *Obj) AreaWKT() *string {
+	var b strings.Builder
+	for _, line := range o.Lines {
+		if len(line) < 2 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("MULTILINESTRING(")
+		} else {
+			b.WriteByte(',')
+		}
+		b.WriteByte('(')
+		for i, p := range line {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(ff(p[0]) + " " + ff(p[1]))
+		}
+		b.WriteByte(')')
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	b.WriteByte(')')
+	s := b.String()
+	return &s
+}
+
+// isArea reports whether a relation describes an area whose polygon a
+// subscription asked for (areaFilters: the filters of those subscriptions).
+func isArea(areaFilters []filters.Filter, tags map[string]string) bool {
+	return (tags["type"] == "multipolygon" || tags["type"] == "boundary") && filters.MatchesAny(areaFilters, 'r', tags)
+}
+
+// boundaryRole: member ways with another role (subarea, label...) are not part of the boundary.
+func boundaryRole(role string) bool { return role == "outer" || role == "inner" || role == "" }
 
 // mean of the unique points (closed rings repeat the first node).
 func mean(points []Point) (Point, bool) {
@@ -165,32 +207,41 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 		}
 	}
 	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS osm_in (osm_type char(1), osm_id bigint, version int,
-		ts timestamptz, lon float8, lat float8, wkt text, tags jsonb, nodes bigint[]) ON COMMIT DROP`); err != nil {
+		ts timestamptz, lon float8, lat float8, wkt text, tags jsonb, nodes bigint[], area_wkt text, members bigint[]) ON COMMIT DROP`); err != nil {
 		return 0, err
 	}
 	if len(upserts) > 0 {
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"osm_in"},
-			[]string{"osm_type", "osm_id", "version", "ts", "lon", "lat", "wkt", "tags", "nodes"},
+			[]string{"osm_type", "osm_id", "version", "ts", "lon", "lat", "wkt", "tags", "nodes", "area_wkt", "members"},
 			pgx.CopyFromSlice(len(upserts), func(i int) ([]any, error) {
 				o := upserts[i]
-				var nodes []int64
+				var nodes, members []int64
 				if len(o.Nodes) > 0 {
 					nodes = o.Nodes
+				}
+				if len(o.Members) > 0 {
+					members = o.Members
 				}
 				tags := o.Tags
 				if tags == nil {
 					tags = map[string]string{}
 				}
-				return []any{string(o.Type), o.ID, o.Version, o.Timestamp, o.Lon, o.Lat, o.WKT(), tags, nodes}, nil
+				return []any{string(o.Type), o.ID, o.Version, o.Timestamp, o.Lon, o.Lat, o.WKT(), tags, nodes, o.AreaWKT(), members}, nil
 			})); err != nil {
 			return 0, err
 		}
 		// Newest version wins. An equal version is re-applied only if its
 		// geometry changed (a way whose nodes moved).
 		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS osm_new ON COMMIT DROP AS
-			SELECT DISTINCT ON (osm_type, osm_id) osm_type, osm_id, version, ts, tags, nodes,
-			       ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS point, ST_GeomFromText(wkt, 4326) AS geom
+			SELECT DISTINCT ON (osm_type, osm_id) osm_type, osm_id, version, ts, tags, nodes, members,
+			       ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS point, ST_GeomFromText(wkt, 4326) AS geom,
+			       osmu.build_area(area_wkt) AS area
 			FROM osm_in ORDER BY osm_type, osm_id, version DESC`); err != nil {
+			return 0, err
+		}
+		// The mean of the member ways can be far outside a long or curved area.
+		if _, err := tx.Exec(ctx, `UPDATE osm_new SET point = ST_PointOnSurface(area), geom = ST_PointOnSurface(area)
+			WHERE area IS NOT NULL`); err != nil {
 			return 0, err
 		}
 		// Without statistics the planner expects few rows, and an import of a
@@ -202,7 +253,8 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 			DELETE FROM osmu.object s USING osm_new i
 			WHERE s.osm_type = i.osm_type AND s.osm_id = i.osm_id
 			  AND (s.version < i.version OR (s.version = i.version AND NOT (
-			       ST_AsBinary(s.geom) = ST_AsBinary(i.geom) AND s.tags = i.tags AND s.nodes IS NOT DISTINCT FROM i.nodes)))
+			       ST_AsBinary(s.geom) = ST_AsBinary(i.geom) AND s.tags = i.tags AND s.nodes IS NOT DISTINCT FROM i.nodes
+			       AND s.members IS NOT DISTINCT FROM i.members AND ST_AsBinary(s.area) IS NOT DISTINCT FROM ST_AsBinary(i.area))))
 			RETURNING s.osm_type, s.osm_id, s.tags`)
 		stale, err := collectChanges(rows, err, true)
 		if err != nil {
@@ -212,8 +264,8 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 		// ON CONFLICT, not NOT EXISTS: it always goes through the primary key,
 		// also while the statistics still say that the table is empty.
 		rows, err = tx.Query(ctx, `
-			INSERT INTO osmu.object (osm_type, osm_id, version, timestamp, tags, geom, point, nodes, updated_at)
-			SELECT osm_type, osm_id, version, ts, tags, geom, point, nodes, now() FROM osm_new i
+			INSERT INTO osmu.object (osm_type, osm_id, version, timestamp, tags, geom, point, nodes, area, members, updated_at)
+			SELECT osm_type, osm_id, version, ts, tags, geom, point, nodes, area, members, now() FROM osm_new i
 			WHERE osmu.in_region(point, $1, $2, $3, $4)
 			ON CONFLICT (osm_type, osm_id) DO NOTHING
 			RETURNING osm_type, osm_id, tags`, b[0], b[1], b[2], b[3])

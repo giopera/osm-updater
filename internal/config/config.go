@@ -9,7 +9,7 @@ import (
 )
 
 // Version of the updater, reported by the control API.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 type Config struct {
 	DatabaseURL string

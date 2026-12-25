@@ -47,6 +47,25 @@ CREATE INDEX IF NOT EXISTS object_geom_idx ON osmu.object USING gist (geom);
 CREATE INDEX IF NOT EXISTS object_tags_idx ON osmu.object USING gin (tags);
 CREATE INDEX IF NOT EXISTS object_nodes_idx ON osmu.object USING gin (nodes);
 
+-- Subscriptions with `areas` also want the polygon of multipolygon and boundary
+-- relations. area: that polygon, NULL when the boundary is not closed.
+-- members: the ways of the boundary, to notice when one of them changes.
+ALTER TABLE osmu.subscription ADD COLUMN IF NOT EXISTS areas boolean NOT NULL DEFAULT false;
+ALTER TABLE osmu.object ADD COLUMN IF NOT EXISTS area geometry(MultiPolygon, 4326);
+ALTER TABLE osmu.object ADD COLUMN IF NOT EXISTS members bigint[];
+CREATE INDEX IF NOT EXISTS object_members_idx ON osmu.object USING gin (members) WHERE members IS NOT NULL;
+
+-- The polygon enclosed by the ways of a boundary (a MultiLineString). Rings
+-- inside others are holes, whatever their role. NULL without a closed ring.
+CREATE OR REPLACE FUNCTION osmu.build_area(wkt text) RETURNS geometry LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE g geometry;
+BEGIN
+    g := ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_BuildArea(ST_GeomFromText(wkt, 4326))), 3));
+    RETURN CASE WHEN g IS NULL OR ST_IsEmpty(g) THEN NULL ELSE g END;
+EXCEPTION WHEN internal_error THEN -- broken geometry must not stop an import
+    RETURN NULL;
+END $$;
+
 -- Region polygon: objects outside it are not kept.
 CREATE TABLE IF NOT EXISTS osmu.region (
     id   integer PRIMARY KEY,
