@@ -19,7 +19,8 @@
             "examples": [["nwr/amenity=charging_station", "nwr/man_made=charge_point"]]
           },
           "description": {"type": ["string", "null"], "maxLength": 500},
-          "areas": {"type": ["boolean", "null"], "description": "true: the view also has a column `area` with the polygon of closed ways and of multipolygon and boundary relations. Omitted: unchanged (false for a new subscription)."}
+          "areas": {"type": ["boolean", "null"], "description": "true: the view also has a column `area` with the polygon of closed ways and of multipolygon and boundary relations. Omitted: unchanged (false for a new subscription)."},
+          "members": {"type": ["boolean", "null"], "description": "true: the view also has a column `members` with the ordered members of relations, and their ways and nodes are kept in osmu.member_way and osmu.member_node. Omitted: unchanged (false for a new subscription)."}
         }
       },
       "Subscription": {
@@ -30,6 +31,7 @@
           "filters": {"type": "array", "items": {"type": "string"}},
           "description": {"type": ["string", "null"]},
           "areas": {"type": "boolean"},
+          "members": {"type": "boolean"},
           "status": {"type": "string", "enum": ["backfill", "catching_up", "ready"]},
           "created_at": {"type": "string", "format": "date-time"},
           "updated_at": {"type": "string", "format": "date-time"},

@@ -66,6 +66,27 @@ EXCEPTION WHEN internal_error THEN -- broken geometry must not stop an import
     RETURN NULL;
 END $$;
 
+-- Subscriptions with `members` (public transport routes) also want what their
+-- relations are made of. rel_members: the members in order, [[type, id, role], ...].
+-- member_way and member_node: the member ways and nodes of those relations, each
+-- stored once however many relations share it, whether or not a filter matches it.
+ALTER TABLE osmu.subscription ADD COLUMN IF NOT EXISTS members boolean NOT NULL DEFAULT false;
+ALTER TABLE osmu.object ADD COLUMN IF NOT EXISTS rel_members jsonb;
+CREATE TABLE IF NOT EXISTS osmu.member_way (
+    osm_id  bigint PRIMARY KEY,
+    version integer NOT NULL,
+    tags    jsonb NOT NULL,
+    nodes   bigint[] NOT NULL,
+    geom    geometry(LineString, 4326) -- NULL with fewer than two known nodes
+);
+CREATE INDEX IF NOT EXISTS member_way_nodes_idx ON osmu.member_way USING gin (nodes);
+CREATE TABLE IF NOT EXISTS osmu.member_node (
+    osm_id  bigint PRIMARY KEY,
+    version integer NOT NULL,
+    tags    jsonb NOT NULL,
+    geom    geometry(Point, 4326) NOT NULL
+);
+
 -- Region polygon: objects outside it are not kept.
 CREATE TABLE IF NOT EXISTS osmu.region (
     id   integer PRIMARY KEY,
@@ -110,6 +131,6 @@ DO $$ BEGIN
     END IF;
 END $$;
 GRANT USAGE ON SCHEMA osmu, osm_feeds TO osm_reader;
-GRANT SELECT ON osmu.subscription, osmu.state, osmu.region TO osm_reader;
+GRANT SELECT ON osmu.subscription, osmu.state, osmu.region, osmu.member_way, osmu.member_node TO osm_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA osm_feeds TO osm_reader;
 ALTER DEFAULT PRIVILEGES IN SCHEMA osm_feeds GRANT SELECT ON TABLES TO osm_reader;

@@ -42,7 +42,8 @@ type Subscription struct {
 	View        string     `json:"view"`
 	Filters     []string   `json:"filters"`
 	Description *string    `json:"description"`
-	Areas       bool       `json:"areas"` // the view has the polygons of relations too
+	Areas       bool       `json:"areas"`   // the view has the polygons of relations too
+	Members     bool       `json:"members"` // the view has the members of relations too
 	Status      string     `json:"status"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
@@ -54,12 +55,12 @@ type Subscription struct {
 // Parsed returns the subscription's filters.
 func (s *Subscription) Parsed() []filters.Filter { return filters.MustParseAll(s.Filters) }
 
-const cols = "name, filters, description, areas, status, created_at, updated_at, ready_at, data_version, changed_at"
+const cols = "name, filters, description, areas, members, status, created_at, updated_at, ready_at, data_version, changed_at"
 
 func scan(row pgx.Row) (*Subscription, error) {
 	var s Subscription
 	var raw []byte
-	if err := row.Scan(&s.Name, &raw, &s.Description, &s.Areas, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ReadyAt,
+	if err := row.Scan(&s.Name, &raw, &s.Description, &s.Areas, &s.Members, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.ReadyAt,
 		&s.DataVersion, &s.ChangedAt); err != nil {
 		return nil, err
 	}
@@ -112,20 +113,40 @@ func AreaFilters(ss []*Subscription) []filters.Filter {
 	return AllFilters(filterBy(ss, func(s *Subscription) bool { return s.Areas }))
 }
 
+// MemberFilters is the union of the filters of the subscriptions that want the
+// members of relations.
+func MemberFilters(ss []*Subscription) []filters.Filter {
+	return AllFilters(filterBy(ss, func(s *Subscription) bool { return s.Members }))
+}
+
 func viewIdent(name string) string { return pgx.Identifier{"osm_feeds", name}.Sanitize() }
 
-func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter, areas bool) error {
+func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter, areas, members bool) error {
 	view := viewIdent(name)
-	if !areas {
-		// CREATE OR REPLACE VIEW cannot remove a column: once there, it stays.
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute
-			WHERE attrelid = to_regclass($1) AND attname = 'area' AND NOT attisdropped)`, view).Scan(&areas); err != nil {
-			return err
-		}
+	// CREATE OR REPLACE VIEW cannot remove or reorder columns: the optional
+	// ones already there stay, in their order, and new ones go last.
+	rows, err := tx.Query(ctx, `SELECT attname::text FROM pg_attribute
+		WHERE attrelid = to_regclass($1) AND attname IN ('area', 'members') AND NOT attisdropped ORDER BY attnum`, view)
+	if err != nil {
+		return err
 	}
-	area := ""
-	if areas {
-		area = `,
+	optional, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if areas && !slices.Contains(optional, "area") {
+		optional = append(optional, "area")
+	}
+	if members && !slices.Contains(optional, "members") {
+		optional = append(optional, "members")
+	}
+	extra := ""
+	for _, column := range optional {
+		if column == "members" {
+			extra += ", rel_members AS members"
+			continue
+		}
+		extra += `,
 		       (CASE WHEN osm_type = 'r' THEN area
 		             WHEN GeometryType(geom) = 'POLYGON' THEN ST_Multi(geom) END)::geometry(MultiPolygon, 4326) AS area`
 	}
@@ -133,7 +154,7 @@ func createView(ctx context.Context, tx pgx.Tx, name string, fs []filters.Filter
 		// Replaced in place, not dropped: client programs build their own
 		// views on top of it, which DROP VIEW would refuse to break.
 		"CREATE OR REPLACE VIEW " + view + ` AS
-        SELECT osm_type, osm_id, version, timestamp, tags, geom, point, updated_at` + area + `
+        SELECT osm_type, osm_id, version, timestamp, tags, geom, point, updated_at` + extra + `
         FROM osmu.object WHERE ` + filters.Where(fs),
 		"GRANT SELECT ON " + view + " TO osm_reader",
 	} {
@@ -157,6 +178,17 @@ func Prune(ctx context.Context, tx pgx.Tx) (int64, error) {
 	// Polygons no subscription asks for any more.
 	_, err = tx.Exec(ctx, "UPDATE osmu.object SET area = NULL, members = NULL WHERE members IS NOT NULL AND NOT COALESCE("+
 		filters.Where(AreaFilters(ss))+", false)")
+	if err != nil {
+		return 0, err
+	}
+	members := MemberFilters(ss)
+	if _, err = tx.Exec(ctx, "UPDATE osmu.object SET rel_members = NULL WHERE rel_members IS NOT NULL AND NOT COALESCE("+
+		filters.Where(members)+", false)"); err != nil {
+		return 0, err
+	}
+	if len(members) == 0 { // otherwise the next full import removes what is left over
+		_, err = tx.Exec(ctx, "TRUNCATE osmu.member_way, osmu.member_node")
+	}
 	return tag.RowsAffected(), err
 }
 
@@ -170,15 +202,16 @@ func filterBy(ss []*Subscription, keep func(*Subscription) bool) []*Subscription
 	return out
 }
 
-// Spec is what a client asks for. A nil Description or Areas keeps the
-// current value (Areas is off for a new subscription).
+// Spec is what a client asks for. A nil Description, Areas or Members keeps the
+// current value (Areas and Members are off for a new subscription).
 type Spec struct {
 	Filters     []string
 	Description *string
 	Areas       *bool
+	Members     *bool
 }
 
-// Upsert creates or changes a subscription, without touching its Areas.
+// Upsert creates or changes a subscription, without touching its Areas and Members.
 func Upsert(ctx context.Context, q db.Q, name string, exprs []string, description *string) (*Subscription, error) {
 	return Put(ctx, q, name, Spec{Filters: exprs, Description: description})
 }
@@ -217,14 +250,18 @@ func Put(ctx context.Context, q db.Q, name string, spec Spec) (*Subscription, er
 	if spec.Areas != nil {
 		areas = *spec.Areas
 	}
-	if old != nil && old.Areas == areas && slices.Equal(sortedCopy(old.Filters), canon) {
+	members := old != nil && old.Members
+	if spec.Members != nil {
+		members = *spec.Members
+	}
+	if old != nil && old.Areas == areas && old.Members == members && slices.Equal(sortedCopy(old.Filters), canon) {
 		if description != nil && (old.Description == nil || *description != *old.Description) {
 			if _, err := tx.Exec(ctx, "UPDATE osmu.subscription SET description = $1, updated_at = now() WHERE name = $2",
 				*description, name); err != nil {
 				return nil, err
 			}
 		}
-		if err := createView(ctx, tx, name, parsed, areas); err != nil { // cheap; repairs a dropped view
+		if err := createView(ctx, tx, name, parsed, areas, members); err != nil { // cheap; repairs a dropped view
 			return nil, err
 		}
 	} else {
@@ -240,6 +277,9 @@ func Put(ctx context.Context, q db.Q, name string, spec Spec) (*Subscription, er
 		if areas { // only a subscription with areas has the polygons
 			have = filterBy(have, func(s *Subscription) bool { return s.Areas })
 		}
+		if members { // and only one with members has those
+			have = filterBy(have, func(s *Subscription) bool { return s.Members })
+		}
 		rep, err := db.GetReplication(ctx, tx)
 		if err != nil {
 			return nil, err
@@ -252,16 +292,16 @@ func Put(ctx context.Context, q db.Q, name string, spec Spec) (*Subscription, er
 		}
 		canonJSON, _ := json.Marshal(canon)
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO osmu.subscription (name, filters, description, areas, status, ready_at)
-			VALUES ($1, $2::jsonb, $3, $5, $4, CASE WHEN $4 = 'ready' THEN now() END)
+			INSERT INTO osmu.subscription (name, filters, description, areas, members, status, ready_at)
+			VALUES ($1, $2::jsonb, $3, $5, $6, $4, CASE WHEN $4 = 'ready' THEN now() END)
 			ON CONFLICT (name) DO UPDATE SET filters = EXCLUDED.filters,
 				description = COALESCE(EXCLUDED.description, osmu.subscription.description),
-				areas = EXCLUDED.areas, status = EXCLUDED.status, ready_at = EXCLUDED.ready_at, updated_at = now(),
+				areas = EXCLUDED.areas, members = EXCLUDED.members, status = EXCLUDED.status, ready_at = EXCLUDED.ready_at, updated_at = now(),
 				data_version = osmu.subscription.data_version + 1, changed_at = now()`,
-			name, string(canonJSON), description, status, areas); err != nil {
+			name, string(canonJSON), description, status, areas, members); err != nil {
 			return nil, err
 		}
-		if err := createView(ctx, tx, name, parsed, areas); err != nil {
+		if err := createView(ctx, tx, name, parsed, areas, members); err != nil {
 			return nil, err
 		}
 		removed, err := Prune(ctx, tx)
@@ -272,7 +312,7 @@ func Put(ctx context.Context, q db.Q, name string, spec Spec) (*Subscription, er
 		if old != nil {
 			verb = "changed"
 		}
-		slog.Info("subscription "+verb, "name", name, "filters", strings.Join(canon, ", "), "areas", areas, "status", status,
+		slog.Info("subscription "+verb, "name", name, "filters", strings.Join(canon, ", "), "areas", areas, "members", members, "status", status,
 			"objects_no_longer_needed", removed)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -328,7 +368,21 @@ type Change struct {
 // Bump advances data_version of the subscriptions touched by these changes
 // and notifies listeners. Runs inside the caller's transaction.
 func Bump(ctx context.Context, tx pgx.Tx, changed []Change) ([]string, error) {
-	if len(changed) == 0 {
+	return bump(ctx, tx, func(s *Subscription) bool {
+		fs := s.Parsed()
+		return slices.ContainsFunc(changed, func(c Change) bool { return filters.MatchesAny(fs, c.Type, c.Tags) })
+	}, len(changed))
+}
+
+// BumpMembers does the same for the subscriptions with Members, when a member
+// way or node changed but its relations did not.
+func BumpMembers(ctx context.Context, tx pgx.Tx) error {
+	_, err := bump(ctx, tx, func(s *Subscription) bool { return s.Members }, 1)
+	return err
+}
+
+func bump(ctx context.Context, tx pgx.Tx, touched func(*Subscription) bool, n int) ([]string, error) {
+	if n == 0 {
 		return nil, nil
 	}
 	ss, err := List(ctx, tx)
@@ -337,8 +391,7 @@ func Bump(ctx context.Context, tx pgx.Tx, changed []Change) ([]string, error) {
 	}
 	var names []string
 	for _, s := range ss {
-		fs := s.Parsed()
-		if slices.ContainsFunc(changed, func(c Change) bool { return filters.MatchesAny(fs, c.Type, c.Tags) }) {
+		if touched(s) {
 			names = append(names, s.Name)
 		}
 	}

@@ -20,7 +20,7 @@ import (
 var testFilters = filters.MustParseAll([]string{"nwr/amenity=charging_station"})
 
 func TestReadExtract(t *testing.T) {
-	objs, err := ReadExtract(context.Background(), xmlOpener("testdata/extract.osm"), testFilters, nil)
+	objs, _, err := ReadExtract(context.Background(), xmlOpener("testdata/extract.osm"), testFilters, Extra{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestFetchObjects(t *testing.T) {
 	cfg := &config.Config{OSMAPIURL: srv.URL}
 	cl := netx.New("test")
 
-	objs, gone, err := FetchObjects(context.Background(), cl, cfg, testFilters, nil, map[Key]int{{'w', 1}: 4, {'w', 2}: 1, {'w', 3}: 5, {'r', 7}: 1})
+	objs, gone, err := FetchObjects(context.Background(), cl, cfg, testFilters, Extra{}, map[Key]int{{'w', 1}: 4, {'w', 2}: 1, {'w', 3}: 5, {'r', 7}: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestFetchObjects(t *testing.T) {
 	}
 
 	// An id the API does not know fails the bulk request: they are asked one by one.
-	objs, gone, err = FetchObjects(context.Background(), cl, cfg, testFilters, nil, map[Key]int{{'w', 99}: 1})
+	objs, gone, err = FetchObjects(context.Background(), cl, cfg, testFilters, Extra{}, map[Key]int{{'w', 99}: 1})
 	if err != nil || len(objs) != 0 || !slices.Equal(gone, []Deletion{{'w', 99, Gone}}) {
 		t.Fatalf("%v %v %v", objs, gone, err)
 	}

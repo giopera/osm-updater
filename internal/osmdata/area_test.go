@@ -10,8 +10,8 @@ import (
 
 func TestReadExtractAreas(t *testing.T) {
 	fs := filters.MustParseAll([]string{"nwr/boundary=protected_area", "nwr/amenity=charging_station"})
-	areas := fs[:1]
-	objs, err := ReadExtract(context.Background(), xmlOpener("testdata/areas.osm"), fs, areas)
+	areas := Extra{Areas: fs[:1]}
+	objs, _, err := ReadExtract(context.Background(), xmlOpener("testdata/areas.osm"), fs, areas)
 	if err != nil {
 		t.Fatal(err)
 	}

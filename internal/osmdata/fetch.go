@@ -37,8 +37,8 @@ func pause(ctx context.Context) error {
 // geometry, from the OSM API. Ways are fetched in bulk, with one more round for
 // their nodes; relations one by one. It returns the objects that match the
 // filters, and a deletion for those that are gone or no longer match.
-// Relations that match areaFilters come with the ways of their boundary.
-func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, areaFilters []filters.Filter, want map[Key]int) ([]*Obj, []Deletion, error) {
+// Relations come with what extra asks for.
+func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []filters.Filter, extra Extra, want map[Key]int) ([]*Obj, []Deletion, error) {
 	var ways []int64
 	var single []Key
 	for k := range want {
@@ -86,30 +86,10 @@ func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, 
 		}
 	}
 
-	var nodes []int64
-	for _, o := range found {
-		nodes = append(nodes, o.Nodes...)
-	}
-	slices.Sort(nodes)
-	nodes = slices.Compact(nodes)
-	loc := make(map[int64]Point, len(nodes))
-	for ids := range slices.Chunk(nodes, nodesPerRequest) {
-		elems, err := multiFetch(ctx, cl, cfg, "nodes", ids)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, e := range elems {
-			if !e.deleted() && e.Lon != nil && e.Lat != nil {
-				loc[e.ID] = Point{*e.Lon, *e.Lat}
-			}
-		}
+	if err := fetchCoords(ctx, cl, cfg, found); err != nil {
+		return nil, nil, err
 	}
 	for _, o := range found {
-		for _, n := range o.Nodes {
-			if p, ok := loc[n]; ok {
-				o.Coords = append(o.Coords, p)
-			}
-		}
 		if c, ok := mean(o.Coords); ok {
 			o.Lon, o.Lat = c[0], c[1]
 			objs = append(objs, o)
@@ -118,7 +98,7 @@ func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, 
 
 	slices.SortFunc(single, func(a, b Key) int { return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.ID, b.ID)) })
 	for _, k := range single {
-		obj, isGone, err := FetchFull(ctx, cl, cfg, fs, areaFilters, k)
+		obj, isGone, err := FetchFull(ctx, cl, cfg, fs, extra, k)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -132,6 +112,36 @@ func FetchObjects(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, 
 		}
 	}
 	return objs, gone, nil
+}
+
+// fetchCoords gives ways the positions of their nodes.
+func fetchCoords(ctx context.Context, cl *netx.Client, cfg *config.Config, ways []*Obj) error {
+	var nodes []int64
+	for _, o := range ways {
+		nodes = append(nodes, o.Nodes...)
+	}
+	slices.Sort(nodes)
+	nodes = slices.Compact(nodes)
+	loc := make(map[int64]Point, len(nodes))
+	for ids := range slices.Chunk(nodes, nodesPerRequest) {
+		elems, err := multiFetch(ctx, cl, cfg, "nodes", ids)
+		if err != nil {
+			return err
+		}
+		for _, e := range elems {
+			if !e.deleted() && e.Lon != nil && e.Lat != nil {
+				loc[e.ID] = Point{*e.Lon, *e.Lat}
+			}
+		}
+	}
+	for _, o := range ways {
+		for _, n := range o.Nodes {
+			if p, ok := loc[n]; ok {
+				o.Coords = append(o.Coords, p)
+			}
+		}
+	}
+	return nil
 }
 
 // multiFetch gets several nodes or ways in one request (kind: "nodes" or
