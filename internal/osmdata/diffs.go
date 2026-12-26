@@ -42,11 +42,14 @@ type Collector struct {
 	Deletes     []Deletion
 	Fetch       map[Key]int    // ways and relations needing their geometry from the OSM API
 	RegionNodes map[int64]bool // nodes created or changed inside the bounding box
+	PartWays    map[int64]bool // member ways and nodes to refresh (subscriptions with members)
+	PartNodes   map[int64]bool
 	ways, rels  []candidate
 }
 
 func NewCollector(fs []filters.Filter, known map[Key]bool, inBBox func(lon, lat float64) bool) *Collector {
-	return &Collector{fs: fs, known: known, inBBox: inBBox, Fetch: map[Key]int{}, RegionNodes: map[int64]bool{}}
+	return &Collector{fs: fs, known: known, inBBox: inBBox, Fetch: map[Key]int{}, RegionNodes: map[int64]bool{},
+		PartWays: map[int64]bool{}, PartNodes: map[int64]bool{}}
 }
 
 // Apply processes the merged diff: nodes, then ways, then relations, by id.
@@ -133,6 +136,8 @@ func (c *Collector) relation(r *osm.Relation, deleted bool) {
 				refs = append(refs, Key{'n', m.Ref})
 			case osm.TypeWay:
 				refs = append(refs, Key{'w', m.Ref})
+			case osm.TypeRelation:
+				refs = append(refs, Key{'r', m.Ref})
 			}
 		}
 		c.rels = append(c.rels, candidate{key.ID, int64(r.Version), refs})
@@ -177,7 +182,7 @@ type apiElement struct {
 
 // FetchFull fetches a way or relation with its geometry from the OSM API.
 // gone is true if it was deleted or no longer matches; obj is nil without geometry.
-func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, areaFilters []filters.Filter, k Key) (obj *Obj, gone bool, err error) {
+func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs []filters.Filter, extra Extra, k Key) (obj *Obj, gone bool, err error) {
 	name := map[byte]string{'w': "way", 'r': "relation"}[k.Type]
 	b, err := cl.Bytes(ctx, fmt.Sprintf("%s/%s/%d/full.json", cfg.OSMAPIURL, name, k.ID), time.Minute)
 	if netx.IsStatus(err, http.StatusNotFound, http.StatusGone) {
@@ -231,7 +236,22 @@ func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, are
 		o.Nodes = me.Nodes
 		c, ok = mean(o.Coords)
 	} else {
-		area := isArea(areaFilters, me.Tags)
+		area := isArea(extra.Areas, me.Tags)
+		if extra.wantsMembers(me.Tags) {
+			o.Refs = make([]Ref, len(me.Members))
+			member := map[Key]bool{}
+			for i, m := range me.Members {
+				o.Refs[i] = Ref{typeLetter[osm.Type(m.Type)], m.Ref, m.Role}
+				member[Key{o.Refs[i].Type, m.Ref}] = true
+			}
+			for i := range doc.Elements {
+				if e := &doc.Elements[i]; e.Type != "relation" && member[Key{typeLetter[osm.Type(e.Type)], e.ID}] {
+					if p := e.part(nodes); p != nil {
+						o.Parts = append(o.Parts, p)
+					}
+				}
+			}
+		}
 		var pts []Point
 		for _, m := range me.Members {
 			if m.Type == "node" {
@@ -257,6 +277,9 @@ func FetchFull(ctx context.Context, cl *netx.Client, cfg *config.Config, fs, are
 		c, ok = mean(pts)
 	}
 	if !ok {
+		if o.Refs != nil {
+			return o, false, nil // a route master: the caller places it among its routes
+		}
 		return nil, false, nil
 	}
 	o.Lon, o.Lat = c[0], c[1]
@@ -299,7 +322,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 	if err != nil {
 		return nil, err
 	}
-	fs, areaFilters := subs.AllFilters(all), subs.AreaFilters(all)
+	fs, extra := subs.AllFilters(all), ExtraOf(all)
 	ts, err := db.ParseISO(state.Timestamp)
 	if err != nil {
 		return nil, fmt.Errorf("replication timestamp: %w", err)
@@ -378,24 +401,35 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 		if end < 0 {
 			return nil, fmt.Errorf("no diffs applied from sequence %d", start)
 		}
-		if col, err = collect(ctx, pool, cfg, fs, len(areaFilters) > 0, merged); err != nil {
+		if col, err = collect(ctx, pool, cfg, fs, extra, merged); err != nil {
 			return nil, err
 		}
-		if len(col.Fetch) <= cfg.OSMAPIMaxFetch {
+		fetch := len(col.Fetch) + len(col.PartWays) + len(col.PartNodes)
+		if fetch <= cfg.OSMAPIMaxFetch {
 			break
 		}
 		if end <= start {
 			return nil, fmt.Errorf("%d ways/relations to fetch from the OSM API for one diff (limit OSM_API_MAX_FETCH=%d): a subscription is too broad",
-				len(col.Fetch), cfg.OSMAPIMaxFetch)
+				fetch, cfg.OSMAPIMaxFetch)
 		}
 		// Too much for one batch: take fewer diffs, the rest follows in the next ones.
 		to = start + (end-start)/2
-		slog.Info("replication: smaller batch", "to_fetch", len(col.Fetch), "from", start, "to", to)
+		slog.Info("replication: smaller batch", "to_fetch", fetch, "from", start, "to", to)
 	}
 	upserts, deletes := col.Upserts, col.Deletes
-	fetched, gone, err := FetchObjects(ctx, cl, cfg, fs, areaFilters, col.Fetch)
+	fetched, gone, err := FetchObjects(ctx, cl, cfg, fs, extra, col.Fetch)
 	if err != nil {
 		return nil, err
+	}
+	if fetched, err = placeParents(ctx, pool, fetched); err != nil {
+		return nil, err
+	}
+	parts, partsGone, err := FetchParts(ctx, cl, cfg, col.PartWays, col.PartNodes)
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range fetched {
+		parts = append(parts, o.Parts...)
 	}
 	upserts = append(upserts, fetched...)
 	deletes = append(deletes, gone...)
@@ -409,6 +443,13 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		if changed, err = WriteObjects(ctx, tx, cfg, upserts, deletes, nil); err != nil {
 			return err
+		}
+		n, err := WriteParts(ctx, tx, parts, partsGone, false)
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			changed = n
 		}
 		next := *state
 		next.Timestamp, next.Granularity, next.Sequence, next.Source = db.ISO(newTS), &gran, &end, source
@@ -431,7 +472,7 @@ func ReplicateOnce(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) 
 
 // collect finds the relevant changes of a merged diff. Only the objects of the
 // diff are looked up in the database, however many are tracked.
-func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []filters.Filter, areas bool, merged Merged) (*Collector, error) {
+func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []filters.Filter, extra Extra, merged Merged) (*Collector, error) {
 	known, err := loadKnown(ctx, pool, merged)
 	if err != nil {
 		return nil, err
@@ -463,7 +504,12 @@ func collect(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, fs []f
 			return nil, err
 		}
 	}
-	if !areas {
+	if len(extra.Members) > 0 {
+		if err := collectParts(ctx, pool, col, merged, changed); err != nil {
+			return nil, err
+		}
+	}
+	if len(extra.Areas) == 0 {
 		return col, nil
 	}
 	// Area relations whose member ways changed (split, rerouted, deleted):

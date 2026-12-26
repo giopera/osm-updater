@@ -112,9 +112,10 @@ func run(ctx context.Context, open opener, p pass, each func(osm.Object)) error 
 //
 // Three reads of the file, relations, then ways, then nodes, each one
 // collecting what the next needs: the member ways of matching relations, the
-// nodes of the ways. Only those are kept in memory. Relations that match
-// areaFilters also get the ways of their boundary.
-func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Filter) ([]*Obj, error) {
+// nodes of the ways. Only those are kept in memory. Relations also get what
+// extra asks for: the ways of their boundary, their members. parts are the
+// member ways and nodes of the latter.
+func ReadExtract(ctx context.Context, open opener, fs []filters.Filter, extra Extra) (objs, parts []*Obj, err error) {
 	type rel struct {
 		obj     *Obj
 		members osm.Members
@@ -122,6 +123,7 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 	var rels []rel
 	memberWays := map[int64]bool{}
 	neededNodes := map[int64]bool{}
+	isPart := map[Key]bool{} // the members of the relations whose members are wanted
 
 	keys := map[string]bool{}
 	for _, f := range fs {
@@ -139,8 +141,15 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 	matchRel := func(r *osm.Relation) bool { return match('r', r.Tags) }
 	if err := run(ctx, open, pass{relations: true, relation: matchRel}, func(o osm.Object) {
 		r := o.(*osm.Relation)
-		rels = append(rels, rel{&Obj{Type: 'r', ID: int64(r.ID), Version: r.Version, Tags: tagMap(r.Tags),
-			Timestamp: timestamp(r.Timestamp)}, r.Members})
+		obj := &Obj{Type: 'r', ID: int64(r.ID), Version: r.Version, Tags: tagMap(r.Tags), Timestamp: timestamp(r.Timestamp)}
+		rels = append(rels, rel{obj, r.Members})
+		if extra.wantsMembers(obj.Tags) {
+			obj.Refs = make([]Ref, len(r.Members))
+			for i, m := range r.Members {
+				obj.Refs[i] = Ref{typeLetter[m.Type], m.Ref, m.Role}
+				isPart[Key{typeLetter[m.Type], m.Ref}] = true
+			}
+		}
 		for _, m := range r.Members {
 			switch m.Type {
 			case osm.TypeWay:
@@ -150,7 +159,7 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 			}
 		}
 	}); err != nil {
-		return nil, fmt.Errorf("reading relations: %w", err)
+		return nil, nil, fmt.Errorf("reading relations: %w", err)
 	}
 
 	var ways []*Obj
@@ -171,8 +180,11 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 		} else {
 			otherWays[int64(w.ID)] = ids
 		}
+		if isPart[Key{'w', int64(w.ID)}] {
+			parts = append(parts, &Obj{Type: 'w', ID: int64(w.ID), Version: w.Version, Tags: tagMap(w.Tags), Nodes: ids})
+		}
 	}); err != nil {
-		return nil, fmt.Errorf("reading ways: %w", err)
+		return nil, nil, fmt.Errorf("reading ways: %w", err)
 	}
 
 	var out []*Obj
@@ -186,12 +198,15 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 		if neededNodes[int64(n.ID)] {
 			loc[int64(n.ID)] = p
 		}
+		if isPart[Key{'n', int64(n.ID)}] {
+			parts = append(parts, &Obj{Type: 'n', ID: int64(n.ID), Version: n.Version, Lon: p[0], Lat: p[1], Tags: tagMap(n.Tags)})
+		}
 		if match('n', n.Tags) {
 			out = append(out, &Obj{Type: 'n', ID: int64(n.ID), Version: n.Version, Lon: p[0], Lat: p[1],
 				Tags: tagMap(n.Tags), Timestamp: timestamp(n.Timestamp)})
 		}
 	}); err != nil {
-		return nil, fmt.Errorf("reading nodes: %w", err)
+		return nil, nil, fmt.Errorf("reading nodes: %w", err)
 	}
 
 	coords := func(ids []int64) []Point {
@@ -202,6 +217,11 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 			}
 		}
 		return c
+	}
+	for _, p := range parts {
+		if p.Type == 'w' {
+			p.Coords = coords(p.Nodes)
+		}
 	}
 	wayPts := map[int64]Point{}
 	wayNodes := otherWays // plus the ways that match themselves
@@ -224,8 +244,10 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 			wayPts[id] = c
 		}
 	}
+	relPts := map[int64]Point{}
+	var parents []rel // no node or way of their own: route masters
 	for _, r := range rels {
-		area := isArea(areaFilters, r.obj.Tags)
+		area := isArea(extra.Areas, r.obj.Tags)
 		var pts []Point
 		for _, m := range r.members {
 			switch m.Type {
@@ -245,10 +267,18 @@ func ReadExtract(ctx context.Context, open opener, fs, areaFilters []filters.Fil
 		}
 		if c, ok := mean(pts); ok {
 			r.obj.Lon, r.obj.Lat = c[0], c[1]
+			relPts[r.obj.ID] = c
+			out = append(out, r.obj)
+		} else if r.obj.Refs != nil {
+			parents = append(parents, r)
+		}
+	}
+	for _, r := range parents {
+		if r.obj.placeAmong(relPts) {
 			out = append(out, r.obj)
 		}
 	}
-	return out, nil
+	return out, parts, nil
 }
 
 // extractTimestamp is the time of the data in the extract.
@@ -427,7 +457,7 @@ func ImportExtract(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, 
 		}
 	}
 
-	objs, err := ReadExtract(ctx, pbfOpener(pbf), fs, subs.AreaFilters(all))
+	objs, parts, err := ReadExtract(ctx, pbfOpener(pbf), fs, ExtraOf(all))
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +465,7 @@ func ImportExtract(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, 
 	for i, s := range targets {
 		names[i] = s.Name
 	}
-	slog.Info("extract read", "data_up_to", db.ISO(ts), "objects", len(objs), "subscriptions", strings.Join(names, ", "))
+	slog.Info("extract read", "data_up_to", db.ISO(ts), "objects", len(objs), "members", len(parts), "subscriptions", strings.Join(names, ", "))
 
 	var changed int
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
@@ -447,6 +477,9 @@ func ImportExtract(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, 
 			keep = &ts
 		}
 		if changed, err = WriteObjects(ctx, tx, cfg, objs, nil, keep); err != nil {
+			return err
+		}
+		if _, err := WriteParts(ctx, tx, parts, nil, full); err != nil {
 			return err
 		}
 		rep, err := db.GetReplication(ctx, tx)

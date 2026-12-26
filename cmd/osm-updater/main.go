@@ -36,10 +36,11 @@ Commands:
   import                        re-import every subscription from a fresh extract now
   replicate                     apply one batch of diffs now
   list                          list subscriptions
-  subscribe <name> <filter>... [--description TEXT] [--areas=true|false]
+  subscribe <name> <filter>... [--description TEXT] [--areas=true|false] [--members=true|false]
                                 create or change a subscription; filters are osmium
                                 tags-filter expressions, e.g. nwr/amenity=charging_station;
-                                --areas=true adds the polygons of relations
+                                --areas=true adds the polygons of relations,
+                                --members=true their members
   unsubscribe <name>            delete a subscription
   add-client <name> [--password PW]
                                 create a database login for a client program
@@ -178,8 +179,9 @@ func run(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, cmd string
 	case "subscribe":
 		desc, rest, ok := flagValue(args, "description")
 		areasFlag, rest, okAreas := flagValue(rest, "areas")
+		membersFlag, rest, okMembers := flagValue(rest, "members")
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: osm-updater subscribe <name> <filter>... [--description TEXT] [--areas=true|false]")
+			return fmt.Errorf("usage: osm-updater subscribe <name> <filter>... [--description TEXT] [--areas=true|false] [--members=true|false]")
 		}
 		var d *string
 		if ok {
@@ -192,6 +194,13 @@ func run(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, cmd string
 				return fmt.Errorf("--areas: true or false")
 			}
 			spec.Areas = &b
+		}
+		if okMembers {
+			b, err := strconv.ParseBool(membersFlag)
+			if err != nil {
+				return fmt.Errorf("--members: true or false")
+			}
+			spec.Members = &b
 		}
 		s, err := subs.Put(ctx, pool, rest[0], spec)
 		if err != nil {

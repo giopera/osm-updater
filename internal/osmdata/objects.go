@@ -16,6 +16,7 @@ package osmdata
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +44,36 @@ type Obj struct {
 	Members   []int64   // area relations: ids of the ways of the boundary
 	Lines     [][]Point // area relations: geometry of those ways
 	Timestamp *time.Time
+	Refs      []Ref  // member relations: all their members, in order
+	Parts     []*Obj // member relations just fetched: their member ways and nodes
 }
+
+// Ref is one member of a relation.
+type Ref struct {
+	Type byte
+	ID   int64
+	Role string
+}
+
+// MarshalJSON writes [type, id, role], short because routes have hundreds.
+func (r Ref) MarshalJSON() ([]byte, error) { return json.Marshal([]any{string(r.Type), r.ID, r.Role}) }
+
+// Extra says which relations need more than a point: the filters of the
+// subscriptions with areas, and of those with members.
+type Extra struct {
+	Areas, Members []filters.Filter
+}
+
+// ExtraOf collects what these subscriptions want.
+func ExtraOf(ss []*subs.Subscription) Extra {
+	return Extra{Areas: subs.AreaFilters(ss), Members: subs.MemberFilters(ss)}
+}
+
+func (e Extra) wantsMembers(tags map[string]string) bool {
+	return filters.MatchesAny(e.Members, 'r', tags)
+}
+
+var typeLetter = map[osm.Type]byte{osm.TypeNode: 'n', osm.TypeWay: 'w', osm.TypeRelation: 'r'}
 
 // Deletion removes an object up to a version.
 type Deletion struct {
@@ -62,19 +92,25 @@ func ff(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
 func (o *Obj) WKT() string {
 	c := o.Coords
 	if o.Type == 'w' && len(c) >= 2 {
-		var b strings.Builder
-		for i, p := range c {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(ff(p[0]) + " " + ff(p[1]))
-		}
 		if len(c) >= 4 && c[0] == c[len(c)-1] {
-			return "POLYGON((" + b.String() + "))"
+			return "POLYGON((" + coordList(c) + "))"
 		}
-		return "LINESTRING(" + b.String() + ")"
+		return lineString(c)
 	}
 	return "POINT(" + ff(o.Lon) + " " + ff(o.Lat) + ")"
+}
+
+func lineString(c []Point) string { return "LINESTRING(" + coordList(c) + ")" }
+
+func coordList(c []Point) string {
+	var b strings.Builder
+	for i, p := range c {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(ff(p[0]) + " " + ff(p[1]))
+	}
+	return b.String()
 }
 
 // AreaWKT is the boundary of an area relation as a MultiLineString, which
@@ -207,12 +243,12 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 		}
 	}
 	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS osm_in (osm_type char(1), osm_id bigint, version int,
-		ts timestamptz, lon float8, lat float8, wkt text, tags jsonb, nodes bigint[], area_wkt text, members bigint[]) ON COMMIT DROP`); err != nil {
+		ts timestamptz, lon float8, lat float8, wkt text, tags jsonb, nodes bigint[], area_wkt text, members bigint[], rel_members jsonb) ON COMMIT DROP`); err != nil {
 		return 0, err
 	}
 	if len(upserts) > 0 {
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"osm_in"},
-			[]string{"osm_type", "osm_id", "version", "ts", "lon", "lat", "wkt", "tags", "nodes", "area_wkt", "members"},
+			[]string{"osm_type", "osm_id", "version", "ts", "lon", "lat", "wkt", "tags", "nodes", "area_wkt", "members", "rel_members"},
 			pgx.CopyFromSlice(len(upserts), func(i int) ([]any, error) {
 				o := upserts[i]
 				var nodes, members []int64
@@ -226,14 +262,18 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 				if tags == nil {
 					tags = map[string]string{}
 				}
-				return []any{string(o.Type), o.ID, o.Version, o.Timestamp, o.Lon, o.Lat, o.WKT(), tags, nodes, o.AreaWKT(), members}, nil
+				var refs any // NULL unless a subscription wants the members
+				if o.Refs != nil {
+					refs = o.Refs
+				}
+				return []any{string(o.Type), o.ID, o.Version, o.Timestamp, o.Lon, o.Lat, o.WKT(), tags, nodes, o.AreaWKT(), members, refs}, nil
 			})); err != nil {
 			return 0, err
 		}
 		// Newest version wins. An equal version is re-applied only if its
 		// geometry changed (a way whose nodes moved).
 		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS osm_new ON COMMIT DROP AS
-			SELECT DISTINCT ON (osm_type, osm_id) osm_type, osm_id, version, ts, tags, nodes, members,
+			SELECT DISTINCT ON (osm_type, osm_id) osm_type, osm_id, version, ts, tags, nodes, members, rel_members,
 			       ST_SetSRID(ST_MakePoint(lon, lat), 4326) AS point, ST_GeomFromText(wkt, 4326) AS geom,
 			       osmu.build_area(area_wkt) AS area
 			FROM osm_in ORDER BY osm_type, osm_id, version DESC`); err != nil {
@@ -254,7 +294,7 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 			WHERE s.osm_type = i.osm_type AND s.osm_id = i.osm_id
 			  AND (s.version < i.version OR (s.version = i.version AND NOT (
 			       ST_AsBinary(s.geom) = ST_AsBinary(i.geom) AND s.tags = i.tags AND s.nodes IS NOT DISTINCT FROM i.nodes
-			       AND s.members IS NOT DISTINCT FROM i.members AND ST_AsBinary(s.area) IS NOT DISTINCT FROM ST_AsBinary(i.area))))
+			       AND s.members IS NOT DISTINCT FROM i.members AND s.rel_members IS NOT DISTINCT FROM i.rel_members AND ST_AsBinary(s.area) IS NOT DISTINCT FROM ST_AsBinary(i.area))))
 			RETURNING s.osm_type, s.osm_id, s.tags`)
 		stale, err := collectChanges(rows, err, true)
 		if err != nil {
@@ -264,8 +304,8 @@ func WriteObjects(ctx context.Context, tx pgx.Tx, cfg *config.Config, upserts []
 		// ON CONFLICT, not NOT EXISTS: it always goes through the primary key,
 		// also while the statistics still say that the table is empty.
 		rows, err = tx.Query(ctx, `
-			INSERT INTO osmu.object (osm_type, osm_id, version, timestamp, tags, geom, point, nodes, area, members, updated_at)
-			SELECT osm_type, osm_id, version, ts, tags, geom, point, nodes, area, members, now() FROM osm_new i
+			INSERT INTO osmu.object (osm_type, osm_id, version, timestamp, tags, geom, point, nodes, area, members, rel_members, updated_at)
+			SELECT osm_type, osm_id, version, ts, tags, geom, point, nodes, area, members, rel_members, now() FROM osm_new i
 			WHERE osmu.in_region(point, $1, $2, $3, $4)
 			ON CONFLICT (osm_type, osm_id) DO NOTHING
 			RETURNING osm_type, osm_id, tags`, b[0], b[1], b[2], b[3])

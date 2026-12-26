@@ -29,6 +29,9 @@ run in their own stacks.
   and stations. A subscription with `"areas": true` (parks, protected areas,
   municipalities) also gets the polygon of its `multipolygon` and `boundary`
   relations, in the column `area` of its view.
+- **Members.** A subscription with `"members": true` (public transport routes)
+  also gets the ordered members of its relations, in the column `members` of its
+  view, and the ways and nodes they refer to (see below).
 - **Import.** A new subscription whose filters are not already covered by
   another one is imported from the regional extract (kept on disk, refreshed
   weekly), then brought up to date by the diffs. The extract is read in three
@@ -66,6 +69,16 @@ run in their own stacks.
 | `point` | A representative point for every object (mean of the unique nodes for ways), with a GiST index |
 | `updated_at` | When the updater last wrote the row |
 | `area` | Only with `areas`: MultiPolygon of closed ways and of `multipolygon` and `boundary` relations; NULL for anything else and for boundaries that are not closed. Polygons of ways are as mapped, so they can be invalid (`ST_MakeValid`) |
+| `members` | Only with `members`: the members of a relation in order, `[["w", 123, "forward"], ["n", 456, "platform"], ...]`; NULL for nodes and ways |
+
+With `members`, the member ways and nodes of those relations are in two tables
+that every client can read, each object once however many relations share it:
+`osmu.member_way` (`osm_id`, `version`, `tags`, `nodes`, `geom` as a LineString,
+also when closed) and `osmu.member_node` (`osm_id`, `version`, `tags`, `geom`).
+They follow the diffs, moved nodes included, and `data_version` grows when one of
+them changes. A member missing from them is outside the extract or deleted.
+Members that are relations are only listed. A relation made only of relations (a
+route master) is placed in the middle of those.
 
 The polygon of a relation is refreshed when the relation or one of its member
 ways gets a new version. When only nodes of a member way are moved, it is
@@ -84,7 +97,7 @@ published on the host. When `CONTROL_TOKEN` is set, requests need
 
 | Endpoint | |
 | --- | --- |
-| `PUT /v1/subscriptions/{name}` | Create or change a subscription. Body: `{"filters": [...], "description": "...", "areas": false}` (only `filters` is required). Idempotent: clients can call it at every start. Returns the view name and the status. |
+| `PUT /v1/subscriptions/{name}` | Create or change a subscription. Body: `{"filters": [...], "description": "...", "areas": false, "members": false}` (only `filters` is required). Idempotent: clients can call it at every start. Returns the view name and the status. |
 | `GET /v1/subscriptions`, `GET /v1/subscriptions/{name}` | Status, `data_version`, filters |
 | `DELETE /v1/subscriptions/{name}` | Drop the subscription and its view; objects no other subscription needs are removed |
 | `POST /v1/nearby` | Objects near some points, read from the extract on disk (see below) |
